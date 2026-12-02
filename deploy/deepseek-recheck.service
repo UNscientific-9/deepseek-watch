@@ -12,20 +12,29 @@ Type=oneshot
 User=root
 Group=root
 WorkingDirectory=/opt/deepseek-watch
-# 复用推送侧 env：QQ_NOTIFY_*、SMTP_* 都在这里；worker 不读取 DEEPSEEK_API_KEY。
+# worker 以 root 运行，但只保留写回事件所需的最小 capability：
+#   CAP_CHOWN      保留事件原属主（webwatch 的 DynamicUser）
+#   CAP_DAC_OVERRIDE / CAP_DAC_READ_SEARCH  读取 /var/lib/private 下 webwatch 数据
+#   CAP_FOWNER     保留事件原权限
+#   CAP_KILL       超时/清理时结束 agent 进程组
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_KILL
+AmbientCapabilities=
+# 复用推送侧 env：QQ_NOTIFY_* 都在这里；worker 不读取 DEEPSEEK_API_KEY。
 EnvironmentFile=/opt/deepseek-watch/env
+# 服务 env 里的站点写入 token 只给 push 用，worker 不需要，主动剔除。
+UnsetEnvironment=INGEST_TOKEN
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONPATH=/opt/deepseek-webwatch
 Environment=RECHECK_STATE_DIR=/var/lib/deepseek-recheck
 Environment=RECHECK_EVENTS_DIR=/var/lib/private/deepseek-webwatch/events
 Environment=RECHECK_VAULT_DIR=/var/lib/private/deepseek-webwatch/bundle-vault
 Environment=RECHECK_PUSH_STATE_DIR=/var/lib/deepseek-watch-push
-Environment=RECHECK_AGENT=/opt/agent/bin/agent
+Environment=RECHECK_AGENT=/opt/claude-code/bin/claude
 Environment=RECHECK_AGENT_SRC=/run/recheck-auth-src
 Environment=RECHECK_AGENT_USER=pi
 Environment=RECHECK_AGENT_GROUP=pi
 Environment=RECHECK_AGENT_HOME_CONFIG=/run/recheck-auth-home.json
-Environment=RECHECK_MODEL=your-model-id
+Environment=RECHECK_MODEL=group/recheck-judge
 # 级别修正默认关闭；先观察复核结论，确认稳定后再改成 1。
 Environment=RECHECK_APPLY_LEVEL=0
 Environment=RECHECK_LEVEL_MIN_GAP=2
@@ -47,6 +56,13 @@ ReadWritePaths=/var/lib/private/deepseek-webwatch/events
 ProtectHome=yes
 BindReadOnlyPaths=-/home/user/.claude:/run/recheck-auth-src
 BindReadOnlyPaths=-/home/user/.claude.json:/run/recheck-auth-home.json
+# worker 只做 Python/sqlite/文件读写和 systemctl/systemd-run 调用。
+SystemCallFilter=@system-service
+# 只看得到自己的进程树，避免 worker 被攻破后遍历其它服务进程。
+ProtectProc=invisible
+ProcSubset=pid
+# 服务密钥文件对 worker 进程本身不可见（EnvironmentFile 在应用沙箱前由 systemd 读取）。
+InaccessiblePaths=-/opt/deepseek-webwatch/env -/opt/deepseek-watch/env
 PrivateTmp=yes
 PrivateDevices=yes
 NoNewPrivileges=yes
@@ -55,6 +71,7 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
+ProtectKernelLogs=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 RestrictRealtime=yes
