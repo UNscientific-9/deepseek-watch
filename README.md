@@ -37,6 +37,7 @@ DeepSeek 的文档、控制台、Harness 和模型能力更新很快，但官方
 | `docwatch/` | 文档站与官网首页巡检：抓取 → 规则定级 → 可选模型解读 → 邮件 |
 | `webwatch/` | 网页 / DSH 更新 / 模型目录 / 价格页 / API 指纹巡检 |
 | `watchsite/` | 汇总 docwatch / webwatch 事件，推送到站点；可选邮件与 QQ 播报 |
+| `pipeline/` | 统一巡检流水线：抓取 → 比对 → 规则判级 → AI 终审 → 发布 → 通知（当前仍在验证） |
 | `watchcloud/` | Cloudflare Pages + Functions + D1 只读站点：首页、详情、筛选、RSS、sitemap |
 | `deploy/` | Linux systemd 单元示例与部署说明 |
 | `tools/` | 前端资源镜像、差异审计等维护工具 |
@@ -69,6 +70,9 @@ python -m docwatch.run --dry-run --data-dir .tmp/docwatch-dryrun
 
 # 同步 / 推送器只打印，不发网络请求
 python -m watchsite.push --dry-run
+
+# 统一流水线影子运行：照常抓取与判读，但不推站点、不发通知
+python -m pipeline.run --dry-run --data-dir .tmp/pipeline-data
 ```
 
 `--dry-run` 仍会真实联网抓取公开页面，但不会写状态、不会发邮件、不会调用模型。
@@ -92,6 +96,7 @@ npm run dev:local
 | `DEEPSEEK_API_KEY` | 可选的 API 指纹 / 余额探测；不配置则跳过 |
 | `SMTP_USER` / `SMTP_PASS` / `SMTP_HOST` | 邮件通知 |
 | `WEBWATCH_LLM_URL` / `WEBWATCH_LLM_MODEL` | 可选的 OpenAI 兼容网关，用于生成更新说明 |
+| `PIPELINE_JUDGE_URL` / `PIPELINE_JUDGE_MODEL` | 可选：统一流水线的 AI 判读网关（Anthropic Messages 兼容） |
 | `INGEST_TOKEN` | 站点写入接口的鉴权 token |
 | `SITE_URL` | 站点公开地址 |
 | `QQ_NOTIFY_*` | 可选的 QQ 播报（NapCat / OneBot v11） |
@@ -105,8 +110,9 @@ npm run dev:local
 
 ## 社区
 
-- QQ 交流群（公开）：`721260245`。仅用于项目使用讨论，不提供 DeepSeek 官方支持。
-- 误报 / 漏报 / 功能建议优先开 GitHub Issue，方便追踪和复现。
+QQ 交流群：`721260245` —— 仅用于项目使用讨论 聊天交流，不提供 DeepSeek 官方支持。
+
+<img src="docs/assets/qq-group-qrcode.png" alt="QQ 群二维码：DS催更办（721260245）" width="320">
 
 ## 安全
 
