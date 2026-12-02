@@ -77,15 +77,15 @@ from datetime import datetime
 from pathlib import Path
 
 DEFAULT_DATA_DIR = os.environ.get("DOCWATCH_DATA_DIR", "/opt/docwatch/data")
-DEFAULT_PI = os.environ.get("DOCWATCH_PI", "/opt/agent/bin/agent")
+DEFAULT_PI = os.environ.get("DOCWATCH_PI", "/opt/pi-agent/bin/pi")
 # systemd 围栏里的 pi 不再跟主服务一起跑 root；默认用现有的 pi 系统用户。
 DEFAULT_PI_USER = os.environ.get("DOCWATCH_PI_USER", "pi")
 DEFAULT_PI_GROUP = os.environ.get("DOCWATCH_PI_GROUP", "pi")
 DEFAULT_PROVIDER = "llm"
-DEFAULT_MODEL = "example-route-v2"
+DEFAULT_MODEL = "your-model-id"
 DEFAULT_FALLBACK_MODEL = ""   # 路由组内已按 order 逐个兜底，外层不再重复切模型
 DEFAULT_THINKING = "high"
-# 服务器实测：/opt/agent-run.sh 里用的就是这个路径
+# 服务器实测：/opt/pi-run.sh 里用的就是这个路径
 DEFAULT_AGENT_SRC = "/home/user/.pi/agent"
 MAX_STEPS = 12
 
@@ -100,7 +100,8 @@ LEVEL_ALIASES = {
 
 # 模型的输出字段（无 level：级别由规则决定）
 # tldr_points / overview / sections 是详情页两版解读的结构化内容；tldr / what_changed /
-# why_matters / action 继续供邮件、RSS、列表摘要和旧版渲染回退使用。
+# evidence / model_note 是省流、原文和证据。why_matters / action 是旧版兼容字段：
+# 新模板不再要求模型输出，邮件渲染遇到空值不展示。
 MODEL_FIELDS = ("tldr", "tldr_points", "overview", "sections", "headline",
                 "what_changed", "why_matters", "action", "evidence", "model_note")
 
@@ -366,8 +367,8 @@ assets/、diff/ 为准；如果运行环境额外提供了只读工具箱（命�
 
 {{
   "headline": "一句话说清这次改了什么，带具体数字/名称；如果免费/仍收费并存要写出反差",   // ≤ 40 字
-  "tldr": "给列表/RSS/邮件用的一句话省流，60-120 字，说清改了什么 + 对用户有什么影响",
-  "tldr_points": ["详情页省流要点：只挑最重要的，每条一句完整的话", "..."],   // 1-7 条
+  "tldr": "给列表/RSS/邮件用的一句话省流，50-100 字（最多 120），说清改了什么 + 对谁有什么影响",
+  "tldr_points": ["一个独立变化点一条，20-60 字（最多 80），带具体对象或数字", "..."],   // 条数＝独立变化点数
   "overview": "详情页总述：本轮整体改了什么、主线是什么；不要提内部定级",   // 1 段
   "sections": [
     {{
@@ -376,19 +377,24 @@ assets/、diff/ 为准；如果运行环境额外提供了只读工具箱（命�
     }}
   ],
   "what_changed": "具体到哪一页、哪一段、改前是什么、改后是什么",   // 2-4 句，供邮件/旧版回退
-  "why_matters": "对他有什么影响（钱/能力/兼容性/要改代码吗）",      // 1-3 句，没影响就说没影响
-  "action": "要不要动手、动什么；不用动就写「无需操作」",
-  "evidence": ["实际看过的证据，例：diff/pricing.diff 第 3 行：13.50 → 15.00", "..."],
+  "evidence": ["前端哈希：原哈希 → 现哈希", "前端版本号：原版本 → 现版本", "其它实际看过的证据，例：diff/pricing.diff 第 3 行：13.50 → 15.00"],
   "model_note": "你自己的看法（可选）：比如「看起来只是措辞微调」「JS 重建但正文没变」"
 }}
 
-详情字段要求（这是详情页「省流 + 详细分析」的固定骨架，必须遵守）：
-- `tldr_points`：1-7 条，只挑最重要的；每条一行、一个完整句子，带具体对象或数字；不要写「详见下文」这类空话，不要把资源文件名/技术细节塞进省流。不要单列「价格与接口未变 / 其他不受影响」这类纯否定句；这类信息只在影响段作为对照出现。
-- `sections`：按主题分组，组数随内容多少而定（1-20 组）。事实材料里**每一条有变化的内容都必须覆盖**；每组至少 1 段，每段约 80-160 字、最多不超过 180 字或 3 句，宁可拆成两小段，不要堆成长墙。
-- `why_matters` 写「对谁有影响、影响是什么」；如果确实没有直接影响，就直接写「对普通用户没有影响，只影响……」，不要为了配合级别硬写重要性。
-- 每个 `paragraphs` 是成段文字，不是要点罗列；要写「改前 → 改后 → 对谁有影响」。详情页渲染时每段前会加一个黑色圆点作视觉锚点（省流圆点是蓝色），正文仍要完整成句。
-- `overview` 是一段连贯总述，不要提「规则定级 / X 级 / 值得看 / 重要」这类内部信息。
-- **权限错误、作业目录、EACCES、BRIEF.md、manifest.json、pages/diff、无法逐条核对**这类内部诊断，不许出现在 headline/tldr/tldr_points/overview/sections/what_changed/why_matters/action/model_note 这些叙述字段里。`evidence` 是唯一例外：可以写「diff/pricing.diff 第 3 行」这种证据文件名和行号，方便读者核对。详细分析里可以写接口名、字段名、页面路径、数字、时间。
+详情字段要求（严格按「事件解读模板 v3」（2026-11-30 定稿）写，这是详情页「省流 + 详细分析」的固定骨架）：
+- `headline`：≤ 40 字，带具体对象和最关键的变化，不写「文档有更新」这类空话。
+- `tldr`：50–100 字（最多 120 字），一句话说清「改了什么 + 对谁有什么影响」，必须带具体对象；不许出现「详见下文」「有一定影响」这类空话。
+- 省流和正文都**禁止**写：改了多少字 / 多少行 / 多少字节 / 多少处 / 多少个文件 / 多少个页面；资源文件名、哈希、构建产物、diff 大小；内部流程（复核、判级、抓取、作业目录、BRIEF、manifest）。
+- `tldr_points`：条数＝用户能感知到的独立变化点数：同一主题、同一类改动合并算 1 个点（比如价格表里输出价、输入价、缓存价一起调整，算「价格调整」1 个点）；不同主题各算 1 个（价格、接口、新页面各 1 个）；纯噪音单独算 1 个点，但写得最粗。不要为了凑条数硬拆，也不要把不同主题硬并；每条一行、一个完整句子，尽量 20–60 字、最多 80 字，带具体对象或数字；不要写「详见下文」这类空话，不要把资源文件名/技术细节塞进省流。不要单列「价格与接口未变 / 其他不受影响」这类纯否定句；这类信息只在正文段落里作为对照出现。纯重建 / 完全没有内容变化时，只写一条「版本号：原版本 → 现版本，正文无变化」；版本号没变就写 `2.1 → 2.1`，没有版本号写 `无 → 无`。
+- `sections`：按主题分节，不按页面分（一个变化跨多页也放同一节）；每节 1-3 段：第一段写「改前 → 改后」，第二段写「对谁有什么影响」；纯噪音合并成 1 节，一两句话说明「没有实质变化」，不逐条列。组数随实际主题数，不硬凑；重要主题每段约 80-160 字、最多不超过 180 字或 3 句，噪音节可以更短。
+- 覆盖度：所有实质变化（价格 / 接口 / 模型 / 条款）都要逐条覆盖，不遗漏；噪音归成一节说明，不逐条列；无法确认的内容写进 model_note/evidence，不要写进 headline/tldr/sections/what_changed 等公共叙述；不要编造。
+- 每个 `paragraphs` 是成段文字，不是要点罗列；要写「改前 → 改后 → 对谁有影响」。详情页渲染时每段前会加一个黑色小圆点作分段符，正文仍要完整成句。
+- `overview` 是 80–200 字的一段连贯总述，说明本轮主线和范围，不重复省流原句；不要提「规则定级 / X 级 / 值得看 / 重要」这类内部信息。
+- `evidence` **最前面固定写两行**（DOCS / 控制台事件必须写，其它来源有版本信息也照此写）：
+  1. `前端哈希：原哈希 → 现哈希`（从 manifest.json 的前端资源 before/after 取；没有变化就两遍写同一个值，如 `abc12345 → abc12345`）
+  2. `前端版本号：原版本 → 现版本`（有版本号写版本号；没有版本号写 `无 → 无`；没有变化就两遍写同一个值，如 `2.1 → 2.1`）
+  前端哈希发生变化时，正文 `sections` 必须写出对应的实际变化内容（哪个页面 / 资源、改前 → 改后），不能只在证据区贴两串哈希。
+- **权限错误、作业目录、EACCES、BRIEF.md、manifest.json、pages/diff、无法逐条核对**这类内部诊断，不许出现在 headline/tldr/tldr_points/overview/sections/what_changed/model_note 这些叙述字段里。`evidence` 是唯一例外：可以写「diff/pricing.diff 第 3 行」这种证据文件名和行号，方便读者核对。详细分析里可以写接口名、字段名、页面路径、数字、时间。
 - 纯重建/噪音也要写清楚「凭什么判断正文没变、对比了哪些文件、哪些东西明确没有变化」，不能只写一句「无影响」。
 
 写法要求（用户不懂技术，但很在意钱和能不能用）：
@@ -399,7 +405,7 @@ assets/、diff/ 为准；如果运行环境额外提供了只读工具箱（命�
 
 【红线】
 - 只读调查：除 ./out/ 外不要写、不要删任何文件；不要 sudo；不要发邮件/发消息；
-- 不要碰 /opt/docwatch、/opt/llm-gateway、other-services 等与本任务无关的服务和配置；
+- 不要碰 /opt/docwatch、/opt/llm、koishi/napcat 等与本任务无关的服务和配置；
 - 不确定就少说，绝对不要编造证据或编造线上页面的内容。
 """
 
@@ -529,7 +535,7 @@ def render_agent_md(job_dir: Path, manifest: dict, args, work: dict) -> str:
                 "工作目录是本次作业的证据目录，先读 BRIEF.md，再决定要不要深挖。\n"
                 "工具箱：{{TOOLBOX}}\n级别由规则决定，你只负责讲清楚改了什么、有什么影响。\n"
                 "最后只输出一个 JSON（headline/tldr/tldr_points/overview/sections/"
-                "what_changed/why_matters/action/evidence/model_note）。\n")
+                "what_changed/evidence/model_note）。\n")
     subs = {
         "{{JOB_DIR}}": str(job_dir),
         "{{JOB_ID}}": str(manifest.get("id", job_dir.name)),
@@ -690,8 +696,8 @@ def _looks_like_secret(value: str) -> bool:
 def _sanitize_models_json(data, allowed_provider: str) -> dict:
     """只保留当前 provider 的启动配置，并去掉真实密钥。
 
-    docwatch 默认 --provider llm，走本机 LLM gateway 网关（apiKey 是短占位符）；
-    other-provider 等第三方 provider 的 51 字符密钥不复制给模型可读目录。
+    docwatch 默认 --provider llm，走本机 LLM 网关（apiKey 是短占位符）；
+    example-provider 等第三方 provider 的 51 字符密钥不复制给模型可读目录。
     """
     if not isinstance(data, dict):
         return {}
@@ -1084,7 +1090,7 @@ def build_command(env: dict, pi_cmd: list, job_dir: Path, args, unit: str = "",
         # 模型只需要作业目录与它自己的临时配置；/home/user 下的 auth.json、
         # models.json 等凭据必须不可见，避免网页提示注入诱导 read 工具读取。
         "--property=ProtectHome=yes",
-        "--property=InaccessiblePaths=-/opt/llm-gateway/data -/opt/docwatch-v2/env "
+        "--property=InaccessiblePaths=-/opt/llm/data -/opt/docwatch-v2/env "
         "-/opt/deepseek-watch/env -/opt/deepseek-webwatch/env "
         "-/opt/docwatch-v2/data/docs.db -/opt/docwatch-v2/data/pi-auth",
         "--property=PrivateDevices=yes",
@@ -1757,7 +1763,7 @@ def normalize_verdict(obj: dict, ctx: dict) -> dict:
     # 详情页两版解读的结构化字段；老 verdict 没有时保持空列表/空字符串，走旧渲染。
     raw_tldr_points = obj.get("tldr_points")
     raw_sections = obj.get("sections")
-    tldr_points = coerce_text_list(raw_tldr_points, limit=7, item_chars=300)
+    tldr_points = coerce_text_list(raw_tldr_points, limit=30, item_chars=300)
     overview = coerce_text(obj.get("overview"), 2000)
     sections = coerce_sections(raw_sections)
     if raw_tldr_points and not tldr_points:
@@ -1776,8 +1782,6 @@ def normalize_verdict(obj: dict, ctx: dict) -> dict:
         first = re.split(r"[。；;\n]", what_changed.strip())[0] if what_changed else ""
         headline = truncate(first or "检测到文档变化", 80)
         warnings.append("模型缺 headline，已从 what_changed 推断")
-    if not why_matters:
-        warnings.append("模型缺 why_matters（影响说明），发信端会留空")
     if not evidence:
         warnings.append("模型 evidence 为空（没有可引用的证据）")
 
@@ -1795,7 +1799,7 @@ def normalize_verdict(obj: dict, ctx: dict) -> dict:
         "headline": headline,
         "what_changed": what_changed,
         "why_matters": why_matters,
-        "action": action or ("无需操作" if level <= 1 else ""),
+        "action": action,
         "evidence": evidence,
         "model_note": model_note,
         # ---- 元数据 ----
@@ -2216,7 +2220,7 @@ def _main(argv=None) -> int:
 
     # 3b) 主模型仍没给出可用结论 → 换备用模型再试一次。
     # 这里让 args.model 真正变成备用模型，pi 的模型身份提示也会跟着变，
-    # 不会出现「实际跑 DeepSeek，模型却以为自己在 Example Model」的情况。
+    # 不会出现「实际跑 DeepSeek，模型却以为自己在 Hy4」的情况。
     if obj is None and args.fallback_model and args.fallback_model != primary_model:
         if not budget_left():
             log_lines.append("fallback skipped: budget")
@@ -2304,12 +2308,12 @@ def _main(argv=None) -> int:
                 "\n\n【复核员的意见：以下内容与证据不符，必须修正（级别不变，规则仍判 {}-{}）】\n"
                 "{}\n\n"
                 "处理要求：\n"
-                "1. 复核员指出「证据里找不到 / 抄错」的句子，从 what_changed、why_matters、"
+                "1. 复核员指出「证据里找不到 / 抄错」的句子，从 what_changed、"
                 "evidence 里删掉，或改成与文件实际内容逐字一致的表述；\n"
                 "2. 不要新增任何证据里没有的数字、字节数、参数名、示例；\n"
                 "3. evidence 只保留你能逐字核对到的行（写清文件名 + 该行内容）；\n"
                 "4. 最后仍然只输出那一个 JSON 对象（headline/tldr/tldr_points/overview/"
-                "sections/what_changed/why_matters/action/evidence/model_note），不要解释。"
+                "sections/what_changed/evidence/model_note），不要解释。"
                 "如果原解读里已有 tldr/tldr_points/overview/sections，重写时必须保留并修正，"
                 "不能省略成空值。"
             ).format(rule_level, LEVEL_LABELS.get(rule_level, ""), review.get("reason") or "")

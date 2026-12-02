@@ -33,12 +33,8 @@ from docwatch.collect import asset as A
 from docwatch.collect.fetch import (ACCEPT_ANY, ACCEPT_HTML, WORKERS, FetchError,
                                     Fetcher, ParseError, human_bytes)
 
-try:  # v1 的正文抽取与段落 diff 已经调好了，直接复用；拿不到就走本地兜底
-    from docwatch.watch_docs import diff_lines as _v1_diff_lines
-    from docwatch.watch_docs import extract_page as _v1_extract_page
-except Exception:  # noqa: BLE001 - 单独拷走 collect 目录时也能跑
-    _v1_diff_lines = None
-    _v1_extract_page = None
+from docwatch.collect.text import diff_lines as _text_diff_lines
+from docwatch.collect.text import extract_page as _text_extract_page
 
 BEIJING = timezone(timedelta(hours=8))
 DB_NAME = "docs.db"
@@ -113,16 +109,7 @@ def text_diff_ops(old_text: str, new_text: str) -> list[dict]:
     """正文段落级 diff：[{kind: change|add|del, before: [...], after: [...]}]。"""
     old_lines = old_text.split("\n") if old_text else []
     new_lines = new_text.split("\n") if new_text else []
-    if _v1_diff_lines is not None:
-        return _v1_diff_lines(old_lines, new_lines)
-    ops: list[dict] = []
-    sm = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
-    for tag, i1, i2, j1, j2 in sm.get_opcodes():
-        if tag == "equal":
-            continue
-        kind = {"replace": "change", "delete": "del", "insert": "add"}[tag]
-        ops.append({"kind": kind, "before": old_lines[i1:i2], "after": new_lines[j1:j2]})
-    return ops
+    return _text_diff_lines(old_lines, new_lines)
 
 
 def diff_stats(ops: list[dict]) -> dict:
@@ -658,10 +645,7 @@ def _carry_asset(old_rec: dict | None, url: str, kind: str, error: FetchError) -
 
 def parse_page(url: str, html: str, final_url: str) -> dict:
     """HTML → 页面记录（标题 / 正文 / 引用 / 两种哈希）。"""
-    if _v1_extract_page is not None:
-        title, lines = _v1_extract_page(html)
-    else:
-        title, lines = "", A.text_lines_from_html(html)
+    title, lines = _text_extract_page(html)
     rsc = A.rsc_text(html)
     if len(rsc) >= 3:  # Next.js 页面（官网首页）正文在 RSC payload 里
         lines = rsc

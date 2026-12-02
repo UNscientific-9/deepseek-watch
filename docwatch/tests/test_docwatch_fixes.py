@@ -51,7 +51,7 @@ def _verdict() -> dict:
         "why_matters": "按现有用量估算，高峰调用成本约 +11%。",
         "action": "下月起预算 +10%。",
         "evidence": ["diff/pricing.diff 第 3 行"],
-        "model": "example-model-a",
+        "model": "example-provider/example-model-b",
         "cards": [{
             "level": 3,
             "page": PAGE,
@@ -354,7 +354,7 @@ class WakeSecurityTests(unittest.TestCase):
     def test_sandbox_hides_credentials_from_model(self):
         text = Path(wake.__file__).read_text(encoding="utf-8")
         self.assertIn("ProtectHome=yes", text)
-        self.assertIn("InaccessiblePaths=-/opt/llm-gateway/data", text)
+        self.assertIn("InaccessiblePaths=-/opt/llm/data", text)
         self.assertIn("InaccessiblePaths=", text)
         self.assertIn("/opt/docwatch-v2/data/docs.db", text)
 
@@ -506,7 +506,7 @@ class WakeSecurityTests(unittest.TestCase):
                 "providers": {
                     "llm": {"baseUrl": "http://127.0.0.1:3425", "api": "openai-completions",
                                "apiKey": "llm", "models": []},
-                    "other-provider": {"baseUrl": "https://example.invalid", "api": "openai-completions",
+                    "example-provider": {"baseUrl": "https://example.invalid", "api": "openai-completions",
                                     "apiKey": secret, "models": []},
                 },
             }
@@ -522,7 +522,7 @@ class WakeSecurityTests(unittest.TestCase):
             copied = (work["agent_dir"] / "models.json").read_text(encoding="utf-8")
             self.assertIn("llm", copied)
             self.assertNotIn("oc_", copied)
-            self.assertNotIn("other-provider", copied)
+            self.assertNotIn("example-provider", copied)
             self.assertFalse((work["agent_dir"] / "mcp.json").exists())
             self.assertFalse((work["agent_dir"] / "models-store.json").exists())
             self.assertIn(secret, work.get("extra_secrets") or [])

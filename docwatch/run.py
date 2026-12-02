@@ -367,7 +367,7 @@ def send_heartbeat(data_dir: Path, job: dict, force: bool = False) -> bool:
         note = "这条是每日心跳：没变化也会发一条，让你知道监控没停。"
 
     rows = [
-        ("巡检轮数", "%d 轮（每 15 分钟一轮）" % st["runs"]),
+        ("巡检轮数", "%d 轮（每 5 分钟一轮）" % st["runs"]),
         ("监控范围", "%d 个页面 + %d 个前端资源" % (pages, assets)),
         ("最近一轮", "%d ms · %d 字节线流量" % (dur, wire)),
         ("当前档位", "高敏（任何变化都发）"),
