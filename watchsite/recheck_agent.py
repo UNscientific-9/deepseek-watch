@@ -102,6 +102,23 @@ def _write_private(path: Path, data: bytes, uid: int | None, gid: int | None) ->
         os.chown(path, 0, gid)
 
 
+def _auth_file_names(root: Path) -> list[str]:
+    """列出凭据目录下的普通文件（拒绝符号链接）；用于逐个只读 bind。"""
+    try:
+        entries = sorted(Path(root).iterdir(), key=lambda item: item.name)
+    except OSError:
+        return []
+    names: list[str] = []
+    for entry in entries:
+        try:
+            info = os.lstat(entry)
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            names.append(entry.name)
+    return names
+
+
 def _runtime_parent() -> Path:
     raw = os.environ.get("RUNTIME_DIRECTORY", "")
     if raw:
@@ -161,12 +178,13 @@ def prepare_agent_auth(
         )
 
     try:
-        os.chmod(root, 0o770)
+        # 凭据目录只读：pi 只需要 r-x，不能改/删凭据副本。
+        os.chmod(root, 0o750)
         if uid is not None and gid is not None and hasattr(os, "geteuid") and os.geteuid() == 0:
             os.chown(root, 0, gid)
             if parent != root:
                 os.chown(parent, 0, gid)
-                os.chmod(parent, 0o770)
+                os.chmod(parent, 0o750)
     except OSError:
         pass
     return {"root": root, "files": copied}
@@ -222,6 +240,9 @@ def build_sandbox_command(
         "CPUQuota=" + cfg.cpu_quota(),
         "TasksMax=128",
         "NoNewPrivileges=yes",
+        # agent 只读文件、只写 out；不需要任何 capability。
+        "CapabilityBoundingSet=",
+        "AmbientCapabilities=",
         "ProtectSystem=strict",
         # 关键：不是 read-only。模型必须看不到 /home/user 下的 .claude/.pi 凭据。
         "ProtectHome=yes",
@@ -233,6 +254,9 @@ def build_sandbox_command(
         "-/var/lib/deepseek-webwatch -/var/lib/deepseek-webwatch-ro -/var/lib/private",
         "PrivateDevices=yes",
         "PrivateTmp=yes",
+        # 共享 pi 用户下也看不到其它 pi 进程的 /proc 信息，不能互相发信号/读环境。
+        "ProtectProc=invisible",
+        "ProcSubset=pid",
         "ProtectKernelTunables=yes",
         "ProtectKernelModules=yes",
         "ProtectControlGroups=yes",
@@ -244,18 +268,31 @@ def build_sandbox_command(
         "RestrictNamespaces=yes",
         "SystemCallArchitectures=native",
         "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+        # 出站白名单：只允许回环（模型网关 127.0.0.1:3425），公网一律拒绝。
+        "IPAddressAllow=localhost",
+        "IPAddressDeny=any",
         "OOMScoreAdjust=200",
         # job 只读；只有 out/ 额外 bind 成可写。
         f"BindReadOnlyPaths={job_dir}:{visible_job}",
         f"BindPaths={out_dir}:{visible_job / 'out'}",
         # 整个 webwatch 观测数据目录只读挂到 /run；Claude 可以查全部历史版本、
         # 缓存和事件，但改不了；/var/lib/private 其它目录仍然不可见。
-        "BindReadOnlyPaths=/var/lib/private/deepseek-webwatch:/run/recheck-data",
+        "BindReadOnlyPaths=/var/lib/private/deepseek-webwatch:/run/deepseek-recheck-webwatch",
         "WorkingDirectory=" + str(visible_job),
         "RuntimeMaxSec=%ds" % (timeout + 15),
     ]
+    config_home = visible_job / "out" / "home" / ".claude"
     if auth_root:
-        properties.append("BindPaths=" + str(auth_root))
+        # 凭据整体只读挂载（备份视图），再逐个只读 bind 到 job out 内的可写配置
+        # 目录：Claude 能正常写缓存/会话，但改不了 settings.json/.credentials.json
+        # 等凭据副本（M3）。
+        auth_root = Path(auth_root)
+        visible_auth = Path(f"/run/deepseek-recheck-auth-{os.getpid()}-{unit[-16:]}")
+        properties.append(f"BindReadOnlyPaths={auth_root}:{visible_auth}")
+        for name in _auth_file_names(auth_root):
+            properties.append(
+                f"BindReadOnlyPaths={auth_root / name}:{config_home / name}"
+            )
 
     argv = [
         "systemd-run", "--wait", "--pipe", "--quiet", "--collect", f"--unit={unit}",
@@ -264,17 +301,18 @@ def build_sandbox_command(
         f"--gid={gid_name}",
     ]
     env = {
-        "HOME": str(out_dir / "home"),
+        # HOME 必须是沙箱内可见路径（job 整体 bind 到 /run 下），不能用宿主机路径。
+        "HOME": str(visible_job / "out" / "home"),
         "PATH": os.environ.get("PATH") or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
         "TZ": "Asia/Shanghai",
         "NO_COLOR": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
-        "RECHECK_WEBWATCH_DIR": "/run/recheck-data",
+        "RECHECK_WEBWATCH_DIR": "/run/deepseek-recheck-webwatch",
     }
     if auth_root:
-        env["CLAUDE_CONFIG_DIR"] = str(auth_root)
+        env["CLAUDE_CONFIG_DIR"] = str(config_home)
     for key, value in env.items():
         argv.append(f"--setenv={key}={value}")
 
@@ -323,9 +361,11 @@ def _ensure_out_home(out_dir: Path, uid: int | None = None, gid: int | None = No
     out_dir.mkdir(parents=True, exist_ok=True)
     home = out_dir / "home"
     home.mkdir(parents=True, exist_ok=True)
+    # Claude 的 CLAUDE_CONFIG_DIR 指向这里：可写，但凭据文件会被只读 bind 覆盖。
+    (home / ".claude").mkdir(parents=True, exist_ok=True)
     if uid is None or gid is None or not hasattr(os, "geteuid") or os.geteuid() != 0:
         return
-    for path in (out_dir, home):
+    for path in (out_dir, home, home / ".claude"):
         try:
             os.chown(path, uid, gid)
             os.chmod(path, 0o750)

@@ -54,7 +54,27 @@ class WorkerCase(unittest.TestCase):
             patcher = mock.patch(target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        # task-8 的 build_job 在空 vault 时会返回 context_status=blocked，
+        # 这是生产正确行为；本文件是 process/queue 流程测试，用 fake job 隔离
+        # 上下文构建，避免把任务拆成“必须造完整快照”的集成测试。
+        build_patcher = mock.patch(
+            "watchsite.recheck.recheck_job.build_job",
+            side_effect=self._fake_build_job,
+        )
+        build_patcher.start()
+        self.addCleanup(build_patcher.stop)
         self.now = datetime(2026, 11, 24, 3, 0, tzinfo=timezone.utc)
+
+    def _fake_build_job(self, job_dir, event, *, events_dir=None, vault_dir=None, **kwargs):
+        job = Path(job_dir)
+        (job / "out").mkdir(parents=True, exist_ok=True)
+        return {
+            "bytes": 123,
+            "digest": "0123456789abcdef",
+            "vault_available": True,
+            "context_status": "complete",
+            "context_digest": "context-digest",
+        }
 
     def write_event(self, event: dict, name: str | None = None) -> Path:
         path = self.events / (name or f"{event.get('slug') or event.get('id')}.json")

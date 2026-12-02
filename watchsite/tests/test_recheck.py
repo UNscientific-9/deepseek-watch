@@ -507,7 +507,7 @@ class VerdictTests(RecheckCase):
             )
         with self.assertRaises(recheck_verdict.VerdictError):
             recheck_verdict.validate_verdict(
-                make_verdict(event, summary="由 example-provider 复核"), event=event
+                make_verdict(event, summary="由 your-model-id 复核"), event=event
             )
 
     def test_major_needs_two_evidence(self) -> None:
@@ -774,26 +774,35 @@ class AgentTests(RecheckCase):
     def test_sandbox_command_contains_required_boundaries(self) -> None:
         job = self.root / "job"
         (job / "out").mkdir(parents=True)
+        auth = self.root / "auth"
+        auth.mkdir()
+        (auth / "settings.json").write_text("{}", encoding="utf-8")
         with mock.patch.object(recheck_agent, "_systemd_available", return_value=True), \
                 mock.patch.object(recheck_agent, "resolve_uid_gid", return_value=(1000, 1000)):
             argv = recheck_agent.build_sandbox_command(
-                job_dir=job, auth_root=self.root / "auth", prompt="hello"
+                job_dir=job, auth_root=auth, prompt="hello"
             )
         joined = "\n".join(argv)
         self.assertIn("--uid=pi", joined)
         self.assertIn("--gid=pi", joined)
         self.assertIn("ProtectHome=yes", joined)
         self.assertIn("ProtectSystem=strict", joined)
+        self.assertIn("CapabilityBoundingSet=", joined)
+        self.assertIn("AmbientCapabilities=", joined)
+        self.assertIn("ProtectProc=invisible", joined)
+        self.assertIn("ProcSubset=pid", joined)
+        self.assertIn("IPAddressAllow=localhost", joined)
+        self.assertIn("IPAddressDeny=any", joined)
         self.assertIn("/home/user/.claude", joined)
         self.assertIn("/home/user/.pi", joined)
         self.assertIn("/opt/llm-gateway/data", joined)
         self.assertIn(f"BindReadOnlyPaths={job}:/run/deepseek-recheck-job-", joined)
         self.assertIn(f"BindPaths={job / 'out'}:/run/deepseek-recheck-job-", joined)
         self.assertIn(
-            "BindReadOnlyPaths=/var/lib/private/deepseek-webwatch:/run/recheck-data",
+            "BindReadOnlyPaths=/var/lib/private/deepseek-webwatch:/run/deepseek-recheck-webwatch",
             joined,
         )
-        self.assertIn("RECHECK_WEBWATCH_DIR=/run/recheck-data", joined)
+        self.assertIn("RECHECK_WEBWATCH_DIR=/run/deepseek-recheck-webwatch", joined)
         self.assertIn("WorkingDirectory=/run/deepseek-recheck-job-", joined)
         self.assertIn("-/var/lib/deepseek-recheck", joined)
         self.assertIn("--model", joined)
@@ -803,6 +812,11 @@ class AgentTests(RecheckCase):
         self.assertIn("--disallowedTools", joined)
         for tool in ("Bash", "WebFetch", "WebSearch", "Task"):
             self.assertIn(tool, joined)
+        # 凭据只读 bind 到 out 内的可写配置目录；不能再把整个 auth 目录 BindPaths 进去。
+        self.assertIn(
+            f"BindReadOnlyPaths={auth / 'settings.json'}:/run/deepseek-recheck-job-", joined
+        )
+        self.assertNotIn(f"BindPaths={auth}", joined)
         self.assertIn("--", argv)
         self.assertEqual(argv[argv.index("--") + 1], "hello")
         self.assertNotIn("--dangerously-skip-permissions", joined)

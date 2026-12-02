@@ -23,10 +23,11 @@ SOURCE_LABELS = {
     "chat": "Chat 网页",
     "platform": "Platform 控制台",
     "harness": "Harness",
+    "app": "手机 App",
     "fingerprint": "模型指纹",
 }
 LEVEL_LABELS = {0: "噪音", 1: "轻微", 2: "值得看", 3: "重要"}
-WEB_SOURCES = ("chat", "platform", "harness", "fingerprint")
+WEB_SOURCES = ("chat", "platform", "harness", "app", "fingerprint")
 ALL_SOURCES = ("docs",) + WEB_SOURCES
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DOCS_HOME = "https://api-docs.deepseek.com/zh-cn/"
@@ -129,6 +130,8 @@ def _text(value: object, limit: int = 4000) -> str:
 
 # 单条 diff 上限：D1 单语句 100KB 的安全余量（服务端 ingest.js 用同一个上限）。
 MAX_DIFF_CHARS = 20_000
+# 变化组上限：与 watchcloud 的 ingest 对齐（100 组），保证「完整对比」不再只显示前 20 组。
+MAX_CHANGE_GROUPS = 100
 
 
 def _text_diff(value: object) -> str:
@@ -228,6 +231,58 @@ def _evidence_list(value: object, limit: int = 20) -> list[str]:
     return out
 
 
+def _frontend_evidence(payload: dict, source: str) -> list[str]:
+    """DOCS / 控制台证据区固定两项：前端哈希、前端版本号。"""
+    if source not in ("docs", "platform"):
+        return []
+    frontend = payload.get("frontend") if isinstance(payload.get("frontend"), dict) else {}
+    old_build = frontend.get("old_build") if isinstance(frontend.get("old_build"), dict) else {}
+    new_build = frontend.get("new_build") if isinstance(frontend.get("new_build"), dict) else {}
+    old_hash = str(frontend.get("old_commit") or old_build.get("commitId") or "").strip()
+    new_hash = str(frontend.get("new_commit") or new_build.get("commitId") or "").strip()
+    old_version = str(old_build.get("appVersion") or old_build.get("clientVersion") or "").strip()
+    new_version = str(new_build.get("appVersion") or new_build.get("clientVersion") or "").strip()
+    return [
+        f"前端哈希：{old_hash or '无'} → {new_hash or '无'}",
+        f"前端版本号：{old_version or '无'} → {new_version or '无'}",
+    ]
+
+
+def _append_frontend_evidence(evidence: list[str], payload: dict, source: str) -> list[str]:
+    """把版本对比追加到证据列表，已有同名行时不重复。"""
+    existing = " ".join(evidence)
+    for line in _frontend_evidence(payload, source):
+        label = line.split("：", 1)[0]
+        if label not in existing:
+            evidence.append(line)
+    return evidence
+
+
+def _docs_frontend(signals: list[dict]) -> dict:
+    """从 docs 的 asset_url 信号里取前端哈希对比。
+
+    优先取 main / runtime~main 的 JS 文件名哈希；没有资源改名时返回空。
+    """
+    candidates = []
+    for signal in signals:
+        if str(signal.get("kind") or "") != "asset_url":
+            continue
+        if str(signal.get("action") or "") != "rename":
+            continue
+        detail = str(signal.get("detail") or "")
+        match = re.search(r"([0-9a-f]{8,})\s*(?:→|->)\s*([0-9a-f]{8,})", detail)
+        if not match:
+            continue
+        asset = str(signal.get("asset") or "")
+        rank = 0 if re.search(r"(?:^|/)main\.[0-9a-f]+\.js$", asset) else 1
+        candidates.append((rank, match.group(1), match.group(2)))
+    if not candidates:
+        return {}
+    candidates.sort(key=lambda item: item[0])
+    _, old_hash, new_hash = candidates[0]
+    return {"old_commit": old_hash, "new_commit": new_hash, "old_build": {}, "new_build": {}}
+
+
 def _payload_size(payload: dict) -> int:
     try:
         return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
@@ -301,6 +356,105 @@ def _fit_release_note(out: dict, limit: int) -> dict:
     return out
 
 
+FRONTEND_PROTECTED_KEYS = ("quality", "totals", "main_js", "main_css")
+# 先砍最影响体积、又最容易重新获取的三类证据；frontend 本身永不被整键删除。
+FRONTEND_FIRST_TRIM = ("file_diffs", "snippets", "changed_files")
+FRONTEND_SECOND_TRIM = (
+    "changed_code_snippets",
+    "removed_code_snippets",
+    "removed_i18n_refs",
+    "added_i18n_refs",
+    "cjk_added",
+    "cjk_removed",
+    "api_added",
+    "api_removed",
+    "upper_added",
+    "css_vars_added",
+    "added_files",
+    "removed_files",
+)
+
+
+def _trim_frontend_list(frontend: dict, key: str, out: dict, limit: int) -> bool:
+    """按一半逐级裁剪一个 frontend 列表；返回是否真的裁过。"""
+    value = frontend.get(key)
+    if not isinstance(value, list) or not value:
+        return False
+    trimmed = False
+    while value and _payload_size(out) > limit:
+        value = value[: max(1, len(value) // 2)] if len(value) > 1 else []
+        frontend[key] = value
+        trimmed = True
+    return trimmed
+
+
+def _fit_frontend(out: dict, limit: int) -> dict:
+    """保护 frontend 证据包：超限时先裁证据列表，绝不再整键丢掉 frontend。
+
+    quality / totals / main_js / main_css 始终保留；被裁掉的证据用
+    frontend_truncated=true 标记，下一轮可以重新从版本仓库补齐。
+    """
+    frontend = out.get("frontend")
+    if not isinstance(frontend, dict):
+        return out
+    frontend = copy.deepcopy(frontend)
+    out["frontend"] = frontend
+    if _payload_size(out) <= limit:
+        return out
+    trimmed = False
+
+    def mark() -> None:
+        nonlocal trimmed
+        trimmed = True
+        # 标记本身也占体积，先写上再继续判断，避免裁完后加标记又超限。
+        frontend["frontend_truncated"] = True
+
+    for key in FRONTEND_FIRST_TRIM:
+        if _trim_frontend_list(frontend, key, out, limit):
+            mark()
+        if _payload_size(out) <= limit:
+            return out
+    for key in FRONTEND_SECOND_TRIM:
+        if _trim_frontend_list(frontend, key, out, limit):
+            mark()
+        if _payload_size(out) <= limit:
+            return out
+    # 仍然超限：非保护键按体积从大到小移除；字符串先截断再考虑移除。
+    others = sorted(
+        (
+            key
+            for key in frontend
+            if key not in FRONTEND_PROTECTED_KEYS and key != "frontend_truncated"
+        ),
+        key=lambda item: len(json.dumps(frontend[item], ensure_ascii=False)),
+        reverse=True,
+    )
+    for key in others:
+        if _payload_size(out) <= limit:
+            break
+        value = frontend.get(key)
+        if isinstance(value, str) and len(value) > 500:
+            frontend[key] = value[:500]
+        else:
+            frontend.pop(key, None)
+        mark()
+    # 最后只截断保护键里的长字符串，键本身必须保留。
+    if _payload_size(out) > limit:
+        for key in FRONTEND_PROTECTED_KEYS:
+            block = frontend.get(key)
+            if isinstance(block, dict):
+                for sub_key, sub_value in list(block.items()):
+                    if _payload_size(out) <= limit:
+                        break
+                    if isinstance(sub_value, str) and len(sub_value) > 200:
+                        block[sub_key] = sub_value[:200]
+                        mark()
+            elif isinstance(block, str) and len(block) > 200:
+                frontend[key] = block[:200]
+                mark()
+    return out
+
+
 def _fit_payload(payload: dict, limit: int = 60_000) -> dict:
     """把 payload 压到 ingest 的上限内；只裁剪展示字段，不动事件本身。"""
     out = dict(payload)
@@ -313,7 +467,8 @@ def _fit_payload(payload: dict, limit: int = 60_000) -> dict:
     size = _payload_size(out)
     if size <= limit:
         return out
-    # 先裁最占地方的列表：changes / models / brief / evidence。
+    # 先裁非 frontend 的展示列表：changes / models / brief / evidence。
+    # 这些字段体积大但不参与复核，不能因为它们超限就牺牲 frontend 证据。
     for key in ("changes", "models", "brief", "evidence"):
         value = out.get(key)
         if not isinstance(value, list):
@@ -324,6 +479,10 @@ def _fit_payload(payload: dict, limit: int = 60_000) -> dict:
             size = _payload_size(out)
         if size <= limit:
             return out
+    out = _fit_frontend(out, limit)
+    size = _payload_size(out)
+    if size <= limit:
+        return out
     # 再清空 diff / 长备注。
     changes = out.get("changes")
     if isinstance(changes, list):
@@ -346,7 +505,11 @@ def _fit_payload(payload: dict, limit: int = 60_000) -> dict:
     # 键只会被删除、体积只会变小，所以「每轮重新找最大键」等价于按首次体积降序删；
     # 每次删除后仍用真实序列化体积判断，不引入估算误差。
     order = sorted(
-        (key for key in out if key not in ("analysis", "job_id", "release_note")),
+        (
+            key
+            for key in out
+            if key not in ("analysis", "job_id", "release_note", "frontend", "quality")
+        ),
         key=lambda item: len(json.dumps(out[item], ensure_ascii=False)),
         reverse=True,
     )
@@ -641,11 +804,11 @@ def _build_docs_analysis(verdict: dict, action: str) -> dict | None:
     """把 docwatch 的结构化判读收敛成详情页 analysis；老 verdict 没有新字段就返回 None。"""
     points = [
         _text(item, 300)
-        for item in _as_list(verdict.get("tldr_points"))[:7]
+        for item in _as_list(verdict.get("tldr_points"))[:30]
         if str(item or "").strip()
     ]
     sections: list[dict] = []
-    for item in _as_list(verdict.get("sections"))[:20]:
+    for item in _as_list(verdict.get("sections"))[:MAX_CHANGE_GROUPS]:
         if not isinstance(item, dict):
             continue
         title = _text(item.get("title"), 200)
@@ -699,7 +862,7 @@ def _changes_from_cards(cards: list[dict]) -> list[dict]:
                 diff=_diff_limited(card.get("diff")),
             )
         )
-        if len(changes) >= 20:
+        if len(changes) >= MAX_CHANGE_GROUPS:
             break
     return changes
 
@@ -790,9 +953,13 @@ def _build_docs_event(job: dict, docwatch_root: Path, now_epoch: int) -> dict | 
         "degraded": bool(verdict.get("degraded")),
         "level_source": _text(verdict.get("level_source"), 100),
     }
+    frontend = _docs_frontend(signals)
+    if frontend:
+        payload["frontend"] = frontend
     if analysis:
         payload["analysis"] = analysis
     payload = _fit_payload(payload)
+    evidence = _append_frontend_evidence(evidence, payload, "docs")
     analysis_text = ""
     fitted_analysis = payload.get("analysis")
     if isinstance(fitted_analysis, dict):
@@ -849,7 +1016,7 @@ def _monitor_changes_detail(payload: dict, level: int) -> list[dict]:
     """
     changes = payload.get("changes") if isinstance(payload.get("changes"), list) else []
     detail: list[dict] = []
-    for change in changes[:20]:
+    for change in changes[:MAX_CHANGE_GROUPS]:
         if not isinstance(change, dict):
             continue
         kind = str(change.get("kind") or "")
@@ -885,7 +1052,7 @@ def _web_changes_detail(raw: object, level: int) -> list[dict]:
     if not items:
         return []
     changes: list[dict] = []
-    for item in items[:40]:
+    for item in items[:MAX_CHANGE_GROUPS]:
         if not isinstance(item, dict):
             continue
         bullets: list[str] = []
@@ -910,7 +1077,7 @@ def _web_changes_detail(raw: object, level: int) -> list[dict]:
             )
         )
     _, detail = _split_changes(changes)
-    return detail[:20]
+    return detail[:MAX_CHANGE_GROUPS]
 
 
 def _normalize_monitor_event(
@@ -936,6 +1103,7 @@ def _normalize_monitor_event(
     if not payload.get("what_changed") and full_summary:
         payload["what_changed"] = full_summary
     payload = _fit_payload(payload)
+    evidence = _append_frontend_evidence(evidence, payload, source)
     # P2-15：缺失 changed_ts 时不能用 now（每轮都变，死信签名永远累计不到阈值）。
     # 文件读取方传文件的 mtime；直接调用时用 0，保证同一内容每轮签名一致。
     changed_ts = _epoch(

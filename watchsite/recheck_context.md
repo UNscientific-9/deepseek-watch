@@ -4,9 +4,24 @@
 
 ## 0. 本次任务的硬性要求（必须先做）
 
-- 你有一个只读全量数据目录 `/run/recheck-data`：里面是 webwatch 的 `events`、`state`、`frontend-cache` 和 `bundle-vault`。只能读，不能写。
-- job 里的 `evidence/files/` 同时包含本条事件的关键**旧版**和**新版**文件；`evidence/changes.diff` 是真实 old→new diff。
-- **必须**对照旧版和新版（或从只读目录按 `BRIEF.md` 的新旧快照号找到对应版本）后再下结论；不能只看新版文件。
+- 你有一个只读全量数据目录 `/run/deepseek-recheck-webwatch`：里面是 webwatch 的 `events`、`state`、`frontend-cache` 和 `bundle-vault`。只能读，不能写。
+- job 里的 `evidence/files/` 同时包含本条事件的关键**旧版**和**新版**文件。
+- **必须**对照旧版和新版（或从只读目录按 `BRIEF.md` 的新旧快照号找到对应版本）后再下结论；不能只看新版文件，也不能只用事件旧摘要下结论。
+
+### 0.1 先读这三个证据文件（比旧事件摘要更权威）
+
+1. `evidence/mirror_summary.json`：从 `bundle-vault` 新旧快照直接统计的全站摘要，包含 `new_snapshot` / `old_snapshot`、`complete` / `previous_complete`、`files_total` / `previous_files_total`、`added` / `removed` / `content_changed` / `unchanged` / `missing`、`page_text_changed`。它回答“全站到底变了几个文件”；不要拿 event payload 里的旧 `totals` 替代它。
+2. `evidence/diff_report.json`：由新旧快照确定性重算的 `old→new` diff，包含 `coverage`、`changed_files_total`、`compared_files`、`baseline_missing`、`truncated` 和 `files[]`（每项有 `file` / `kind` / `old_url` / `new_url` / `added_count` / `removed_count` / `diff`）。**代码变化的唯一事实来源**；`evidence/changes.diff` 只是兼容旧流程的人读汇总，可能只有技术摘要，不能替代 diff_report。
+3. `context_report.json`：上下文完整性报告，包含 `status`（`complete` / `degraded` / `blocked`）、`event_hash`、`context_digest`、`required_checks`、`gaps[]` 和 `files[]`（每项有 `expected` / `present` / `truncated` / `sha256`）。它是机器可读的“证据缺什么”清单。
+
+### 0.2 context_report 状态怎么用
+
+- `complete`：必需字段、新旧快照、关键 main.js 两侧和 diff 覆盖率都齐全，可以按证据下 `confirmed` 结论（quality 视实际证据定 `ok` / `internal` / `partial`）。
+- `degraded`：只缺次要文件/非关键 diff。可以做 `confirmed` 但 `quality` 只能是 `partial`，或做 `uncertain` + `partial`；`limitations` 必须列出 `gaps` 里的 code。
+- `blocked`：缺事件必备字段、新旧快照、主 main.js 任一侧或关键文件被截断。**worker 不应启动复核 agent**；如果你收到这种 job，只能输出 `verdict="uncertain"`、`quality="partial"`，并在 `limitations` 写 `CONTEXT_BLOCKED` 与具体 gap code，绝不能给 `confirmed`。
+
+### 0.3 其他硬性要求
+
 - **删除/移除也是真变化**：删除一条提示、按钮、入口、字段、条款，和新增一样要写出来。`cjk_added` 为空不代表没有变化，必须看 `cjk_removed`、`removed_i18n_refs`、`removed_code_snippets`、`i18n.removed`、`css_rule_changes.removed` 和 `evidence/changes.diff`。
 - 如果关键材料不足以做新旧对照（旧版主包/分片拿不到），只能输出 `verdict="uncertain"`、`quality="partial"`，并在 `limitations` 写清楚缺什么；不能先写 `confirmed` 再用“无法确认”当结论。**已经有可对照的新旧文案/代码 diff 时，不要仅因个别资源未展开就判 partial**：结论可以 `ok`，把未展开的部分写进 `limitations`。
 - 在 `checks` 中至少写一条你实际看过的旧版/新版文件或 diff，例如“对比 evidence/files 旧版/新版 2653 分片”。
@@ -50,7 +65,7 @@
 - **真变化**：新增/删除/改写用户能看到的文案、入口、交互、页面结构、接口路径或参数；价格/计费/限流/配额数字变化；登录/账号/安全流程变化。
 - **删除型真变化**：删掉一条提示、按钮、入口、字段、条款、校验或交互，不能因为 `cjk_added` 为空就判“没有可见变化”；`cjk_removed`、`removed_i18n_refs`、`removed_code_snippets`、`i18n.removed`、`css_rule_changes.removed` 和 `changes.diff` 都要看。
 - **可能是噪音**：`appVersion`、`commitId`、构建时间、资源文件名 hash、纯 CSS 变量顺序、空行/缩进、埋点字段、重复打包。
-- **判断依据必须来自 job 证据**：`evidence/frontend.json` 的 `cjk_added`、`cjk_removed`、`removed_i18n_refs`、`removed_code_snippets`、`api_added`、`api_removed`、`changed_code_snippets`、`i18n`、`css_rule_changes`、`changed_files`，以及 `evidence/changes.diff`、`evidence/files/` 里的新旧文本。
+- **判断依据必须来自 job 证据**：`evidence/diff_report.json`、`evidence/mirror_summary.json`、`evidence/frontend.json` 的 `cjk_added`、`cjk_removed`、`removed_i18n_refs`、`removed_code_snippets`、`api_added`、`api_removed`、`changed_code_snippets`、`i18n`、`css_rule_changes`、`changed_files`，以及 `evidence/changes.diff`、`evidence/files/` 里的新旧文本。
 - 证据不足时不要猜：输出 `verdict="uncertain"`、`quality="partial"`，说明缺什么；如果缺的只是次要资源、核心变化已有新旧对照，则照常 `confirmed` + `ok`，并在 `limitations` 注明未展开范围。
 
 ## 5. 文案要求（站点会直接展示）
@@ -60,6 +75,7 @@
 - `impact`：不超过 400 个字符；对谁有影响、影响是什么；没有影响就直说“对普通用户没有影响”。
 - `action`：不超过 300 个字符；要不要动手、动什么；不用动就写“无需操作”。
 - **禁止出现**：`i18n`、`commit`、`chunk`、`manifest`、`payload`、`sha256`、`字节`、`分片`、`哈希`、`构建产物`、模型名、内部文件路径、job 目录、权限/沙箱等诊断信息。
+- **公共字段禁止模糊措辞**：`title` / `summary` / `impact` / `action` / `basis`（会直接展示给用户）不得出现“尚待核对、待核实、无法确认、无法判断、无法定位、具体位置无法确认、具体可见效果尚待核对”等同类说法；`reason` / `level_suggestion.reason` 也会被门禁扫描，同样不要用这些措辞。有 diff_report 证据时必须写出具体改前→改后；确实存在的证据缺口只能写在 `limitations` / `evidence_gaps` / `checks` / `model_note` 这些内部缺口区，不能写进公共字段。
 - 不要写“规则判为 X 级”“模型认为”这类内部口径。
 - 不要为了显得重要而夸大；也不要把明确的重要变化说成“无需关注”。
 
@@ -110,12 +126,13 @@
 
 ## 7. 判断步骤（建议）
 
-1. 读 `event.json`：当前级别、质量、标题、摘要、影响、建议。
-2. 读 `BRIEF.md` 和 `evidence/changes.diff`：列出实际变化；重点核对旧版和新版之间的删除、新增、改写。
-3. 看 `evidence/manifest.json` 与 `evidence/files/`：打开旧版和新版关键文件。`manifest_scope` 是 `relevant` 时清单只列本条事件相关 URL；是 `partial-no-url` 时说明事件没有 URL 锚点、清单只挑了最多 12 条主要条目（不完整），这两种情况都要到 `/run/recheck-data/bundle-vault/snapshots/` 按 `BRIEF.md` 的新旧快照号查全量；是 `complete-no-url` 时清单已保留全部条目。job 里文件缺失或版本仓库不可用时同样去该只读目录找。
-4. 看 `recent-events.json`：是否与近期事件重复（同页面同变化）。
-5. 按证据给 verdict / quality / 文案 / 级别建议；删除提示时写出原文。
-6. 写 `out/verdict.json`，写完立即停止。
+1. 读 `context_report.json`：先看 `status` 和 `gaps`。`blocked` 按第 0.2 节处理，不要继续给 `confirmed`。
+2. 读 `event.json`：当前级别、真实 quality（不是 unknown）、标题、摘要、影响、建议。
+3. 读 `evidence/mirror_summary.json` 与 `evidence/diff_report.json`：用全站计数判断“是不是局部变化”，用 diff_report 的 `files[]` 列出实际代码变化；再读 `BRIEF.md` 和 `evidence/changes.diff` 交叉核对（changes.diff 不完整时以 diff_report 为准）。
+4. 看 `evidence/manifest.json` 与 `evidence/files/`：打开旧版和新版关键文件。`manifest_scope` 是 `relevant` 时清单只列本条事件相关 URL；是 `partial-no-url` 时说明事件没有 URL 锚点、清单只挑了最多 12 条主要条目（不完整），这两种情况都要到 `/run/deepseek-recheck-webwatch/bundle-vault/snapshots/` 按 `BRIEF.md` 的新旧快照号查全量；是 `complete-no-url` 时清单已保留全部条目。job 里文件缺失或版本仓库不可用时同样去该只读目录找。
+5. 看 `recent-events.json`：是否与近期事件重复（同页面同变化）。
+6. 按证据给 verdict / quality / 文案 / 级别建议；删除提示时写出原文。
+7. 写 `out/verdict.json`，写完立即停止。
 
 ## 8. 禁止事项
 

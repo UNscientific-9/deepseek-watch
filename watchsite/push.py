@@ -21,6 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Iterable
 
 from . import alert, qq, state
@@ -99,6 +100,51 @@ def _validate_ingest_url(url: str) -> None:
         raise ValueError("INGEST_URL 不允许包含账号密码")
     if any(ord(char) < 32 or ord(char) == 127 for char in url):
         raise ValueError("INGEST_URL 含控制字符")
+
+
+def _push_lock_path() -> Path | None:
+    """推送单实例锁位置：优先 PUSH_LOCK_PATH，否则用 StateDirectory。"""
+    raw = os.getenv("PUSH_LOCK_PATH", "").strip()
+    if raw:
+        return Path(raw)
+    directory = state.state_dir()
+    return directory / "push.lock" if directory is not None else None
+
+
+def _acquire_lock(path: Path):
+    """非阻塞进程锁；拿不到返回 None（同 recheck 的 fcntl/msvcrt 方式）。"""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(path, "a+", encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write("0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def _release_lock(handle) -> None:
+    if handle is None:
+        return
+    try:
+        handle.close()
+    except OSError:
+        pass
 
 
 def _chunks(items: list[dict], size: int) -> list[list[dict]]:
@@ -265,6 +311,7 @@ def _build_push_metrics(
     rejected: dict[str, dict],
     quality_counts: dict[str, int],
     previous: dict,
+    sent_versions_missing: int = 0,
 ) -> dict:
     """汇总本轮推送结果，写入 push state，供下一轮 meta 带上站。"""
     previous = previous if isinstance(previous, dict) else {}
@@ -280,6 +327,9 @@ def _build_push_metrics(
         "backlog_count": _backlog_count(events, sent_ids, rejected),
         "quality_counts": quality_counts,
     }
+    if sent_versions_missing:
+        # sent_versions 丢失不是一次推送失败，但要留下可追踪的告警计数。
+        metrics["sent_versions_missing"] = max(0, int(sent_versions_missing))
     if last_push:
         metrics["last_push_ts"] = last_push
     return metrics
@@ -611,12 +661,16 @@ def _quality_blocked(event: dict) -> bool:
 
 
 def _new_events(
-    events: list[dict], sent_ids: list[str], versions: dict[str, str] | None = None
+    events: list[dict],
+    sent_ids: list[str],
+    versions: dict[str, str] | None = None,
+    missing_versions: list[str] | None = None,
 ) -> list[dict]:
     """返回新事件，以及「已推送但内容被修正」的事件。
 
     老状态没有 sent_versions：对已在 sent_ids 里的 id 按已发送处理，
-    避免升级后把历史事件全量重推；新事件正常记录版本。
+    避免升级后把历史事件全量重推；但这些 id 必须通过 missing_versions
+    回报给调用方记录告警，并在本轮补建 _event_digest 基线，不能静默跳过。
     """
     versions = versions or {}
     seen = set(sent_ids)
@@ -629,7 +683,11 @@ def _new_events(
             out.append(event)
             continue
         previous = versions.get(event_id)
-        if previous and previous != _event_digest(event):
+        if not previous:
+            if missing_versions is not None:
+                missing_versions.append(event_id)
+            continue
+        if previous != _event_digest(event):
             out.append(event)
     return out
 
@@ -814,6 +872,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verbose", action="store_true", help="打印每条事件标题")
     args = parser.parse_args(argv)
 
+    lock_path = None if args.dry_run else _push_lock_path()
+    lock = _acquire_lock(lock_path) if lock_path is not None else None
+    if lock_path is not None and lock is None:
+        print("[watchsite] 另一个推送进程仍在运行，本轮跳过", file=sys.stderr)
+        return 0
+    try:
+        return _push_locked(args)
+    finally:
+        _release_lock(lock)
+
+
+def _push_locked(args) -> int:
     now_ts = int(time.time())
     sent_ids, rejected, versions, metrics = _load_push_state()
     try:
@@ -856,7 +926,28 @@ def main(argv: list[str] | None = None) -> int:
         else:
             failures.append(str(item))
 
-    new_events = _new_events(events, sent_ids, versions)
+    missing_versions: list[str] = []
+    new_events = _new_events(events, sent_ids, versions, missing_versions)
+    if missing_versions:
+        # sent_versions 丢失时不能静默按「已发送」跳过：先记告警和指标，再用当前
+        # _event_digest 补建基线，这样从下一轮起仍然能发现内容修正并重推。
+        by_id = {str(event.get("id") or ""): event for event in events}
+        for event_id in missing_versions:
+            event = by_id.get(event_id)
+            if event is not None:
+                versions[event_id] = _event_digest(event)
+        message = (
+            f"{len(missing_versions)} 个已推送事件缺少 sent_versions 版本摘要，"
+            "无法判断内容是否被修正；已用当前内容重建摘要基线，后续变化仍会重推。"
+        )
+        print(f"[watchsite] 警告：{message}", file=sys.stderr)
+        if not args.dry_run:
+            alert.notify(
+                "push-state-sent-versions-missing",
+                "[DeepSeek 观测站] 推送版本记录缺失",
+                message,
+                now_ts,
+            )
     blocked = [event for event in new_events if _quality_blocked(event)]
     if blocked:
         print(
@@ -923,6 +1014,7 @@ def main(argv: list[str] | None = None) -> int:
         rejected=rejected,
         quality_counts=_quality_counts(events),
         previous=metrics,
+        sent_versions_missing=len(missing_versions),
     )
     if state.state_dir() is not None:
         if not _save_push_state(sent_ids, rejected, versions, metrics):

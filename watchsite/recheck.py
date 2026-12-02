@@ -23,7 +23,10 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
+import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,6 +36,17 @@ from . import recheck_verdict
 
 LOG = logging.getLogger("watchsite.recheck")
 SCHEMA_VERSION = 1
+# 与 deploy/deepseek-recheck.service 的 TimeoutStartSec 保持一致：系统会在 4200s
+# 杀掉整个 service，队列里的 running 记录必须在那之前回收，否则会多卡约 50 分钟。
+SERVICE_TIMEOUT_START_SECONDS = 4200
+STALE_MARGIN_SECONDS = 300
+MAX_STALE_RUNNING_SECONDS = SERVICE_TIMEOUT_START_SECONDS - STALE_MARGIN_SECONDS
+_IS_POSIX = os.name == "posix"
+
+
+def stale_running_seconds() -> int:
+    """recover_stale 的实际阈值：永远小于 service 的 TimeoutStartSec。"""
+    return min(int(cfg.stale_running_seconds()), MAX_STALE_RUNNING_SECONDS)
 
 
 # ---------------------------------------------------------------------------
@@ -79,12 +93,17 @@ HASH_TOP_FIELDS = (
 )
 HASH_PAYLOAD_FIELDS = (
     "frontend", "changes", "commit_id", "level_rule", "what_changed",
-    "degraded", "frontend_health",
+    "degraded", "frontend_health", "evidence_version", "diff_report",
 )
 HASH_FRONTEND_FIELDS = (
     "totals", "main_js", "main_css", "changed_files", "changed_code_snippets",
     "cjk_added", "api_added", "upper_added", "css_vars_added", "i18n",
     "css_rule_changes", "added_files", "removed_files", "snippets",
+    "file_diffs", "removed_code_snippets", "removed_i18n_refs",
+    "added_i18n_refs", "truncation_reasons", "diff_report", "evidence_version",
+    "semantic_changes", "string_literals_added", "string_literals_removed",
+    "class_tokens_added", "class_tokens_removed", "dom_attrs_added",
+    "dom_attrs_removed",
     "truncated", "baseline_missing", "old_commit", "new_commit", "old_build",
     "new_build", "main_js_url", "main_css_url",
 )
@@ -157,7 +176,7 @@ def _level(event: dict) -> int:
 
 
 class Queue:
-    STATUSES = ("queued", "running", "done", "failed", "ignored")
+    STATUSES = ("queued", "running", "done", "failed", "blocked", "ignored")
 
     def __init__(self, path: Path, *, read_only: bool = False) -> None:
         self.path = Path(path)
@@ -390,27 +409,34 @@ class Queue:
         return "requeued"
 
     def claim_next(self, now: datetime) -> dict | None:
-        row = self.conn.execute(
-            "SELECT * FROM recheck_queue WHERE status = 'queued' "
-            "ORDER BY enqueued_at, rowid LIMIT 1"
-        ).fetchone()
-        if row is None:
+        """原子领取：UPDATE ... WHERE status='queued'，rowcount=1 才算领到。"""
+        if self.read_only:
             return None
-        record = dict(row)
-        attempts = int(record.get("attempts") or 0) + 1
-        self._write(
-            str(record["event_id"]),
-            status="running",
-            now=now,
-            attempts=attempts,
-            started_at=_iso(now),
-            last_error="",
-            finished_at=None,
-        )
-        record["attempts"] = attempts
-        record["status"] = "running"
-        record["started_at"] = _iso(now)
-        return record
+        while True:
+            row = self.conn.execute(
+                "SELECT * FROM recheck_queue WHERE status = 'queued' "
+                "ORDER BY enqueued_at, rowid LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            record = dict(row)
+            attempts = int(record.get("attempts") or 0) + 1
+            current = _iso(now)
+            cursor = self.conn.execute(
+                "UPDATE recheck_queue SET status = 'running', attempts = ?, "
+                "started_at = ?, finished_at = NULL, last_error = '', updated_at = ? "
+                "WHERE event_id = ? AND status = 'queued'",
+                (attempts, current, current, record["event_id"]),
+            )
+            self.conn.commit()
+            if cursor.rowcount == 1:
+                record["attempts"] = attempts
+                record["status"] = "running"
+                record["started_at"] = current
+                record["updated_at"] = current
+                return record
+            # 另一个 worker 抢走了这一行；继续取下一个 queued，绝不能双领。
+            continue
 
     def mark_done(
         self,
@@ -454,6 +480,12 @@ class Queue:
             last_error=str(error)[:1000],
             job_dir=job_dir[:500],
         )
+        if status == "failed":
+            # 终态不再自动重试，必须让运维可见；_alert 内部有 6 小时冷却。
+            _alert(
+                "复核失败终态",
+                f"事件 {event_id} 复核失败已达 {attempts} 次，进入 failed 终态：{error}",
+            )
         return status
 
     def mark_failed_terminal(
@@ -463,6 +495,19 @@ class Queue:
         self._write(
             event_id,
             status="failed",
+            now=now,
+            finished_at=_iso(now),
+            last_error=str(error)[:1000],
+            job_dir=job_dir[:500],
+        )
+
+    def mark_blocked(
+        self, event_id: str, *, now: datetime, error: str, job_dir: str = ""
+    ) -> None:
+        """上下文缺口无法自动补齐：落 blocked 终态，不再占队头；可用 --retry 重开。"""
+        self._write(
+            event_id,
+            status="blocked",
             now=now,
             finished_at=_iso(now),
             last_error=str(error)[:1000],
@@ -508,7 +553,7 @@ class Queue:
         )
 
     def recover_stale(self, now: datetime) -> int:
-        cutoff = now - timedelta(seconds=cfg.stale_running_seconds())
+        cutoff = now - timedelta(seconds=stale_running_seconds())
         recovered = 0
         for row in self.conn.execute(
             "SELECT * FROM recheck_queue WHERE status = 'running'"
@@ -524,6 +569,11 @@ class Queue:
                     finished_at=_iso(now) if status == "failed" else None,
                     last_error="running 超过时限，已回收",
                 )
+                if status == "failed":
+                    _alert(
+                        "复核失败终态",
+                        f"事件 {row['event_id']} 的 running 记录超过时限，回收后进入 failed 终态",
+                    )
                 recovered += 1
         return recovered
 
@@ -661,7 +711,7 @@ def scan(
             continue
         record = queue.get(event_id)
         if not is_eligible(event):
-            if record and record.get("status") in ("queued", "running"):
+            if record and record.get("status") in ("queued", "running", "blocked"):
                 if not dry_run:
                     queue.mark_ignored(event_id, now=now, error="不再符合复核范围")
                 stats["ignored"] += 1
@@ -676,10 +726,23 @@ def scan(
                 continue
             seen = queue.seen(event_id)
             if seen:
-                # 已归档的墓碑：事件文件还在，不能重新当成新事件。
-                if str(seen.get("event_hash") or "") != hash_value and not dry_run:
-                    queue.touch_seen(
-                        event_id, event_path=path, event_hash_value=hash_value, now=now
+                # 已归档的墓碑：内容没变时继续当作已处理；内容变了说明上游修正过
+                # 事件，必须重新入队复核，不能只更新墓碑把变化永久吞掉。
+                if str(seen.get("event_hash") or "") == hash_value:
+                    continue
+                stats["requeued"] += 1
+                if not dry_run:
+                    queue.forget_seen(event_id)
+                    queue.upsert_queued(
+                        event_id,
+                        event_path=path,
+                        event_hash_value=hash_value,
+                        source=str(event.get("source") or ""),
+                        quality=_quality(event),
+                        level_before=_level(event),
+                        now=now,
+                        reset_attempts=True,
+                        last_error="已归档事件内容变化，已重新入队",
                     )
                 continue
             if first_run:
@@ -734,7 +797,7 @@ def scan(
                     reset_attempts=True,
                     last_error="事件在复核期间被改写，已重新入队",
                 )
-        elif status in ("done", "failed", "ignored", "queued"):
+        elif status in ("done", "failed", "ignored", "blocked", "queued"):
             stats["requeued"] += 1
             if not dry_run:
                 queue.upsert_queued(
@@ -798,20 +861,81 @@ def init_baseline(
 # ---------------------------------------------------------------------------
 
 
-def write_event_preserving(path: Path, event: dict) -> None:
-    """原子写事件，并保留原文件的属主/权限（webwatch DynamicUser 必须能读）。"""
-    path = Path(path)
-    directory = path.parent
-    directory.mkdir(parents=True, exist_ok=True)
+class EventWriteRejected(OSError):
+    """事件写入目标不安全（符号链接 / 越界）；拒绝而不是跟随。"""
+
+
+def _events_root_real() -> Path:
+    """返回事件目录的真实路径；事件目录本身是符号链接时直接拒绝。"""
+    root = Path(cfg.events_dir())
     try:
-        info = path.stat()
-        uid, gid, mode = info.st_uid, info.st_gid, info.st_mode & 0o777
+        info = os.lstat(root)
+    except OSError as exc:
+        raise EventWriteRejected(f"事件目录不存在：{root}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise EventWriteRejected(f"事件目录是符号链接，拒绝写入：{root}")
+    if not stat.S_ISDIR(info.st_mode):
+        raise EventWriteRejected(f"事件目录不是目录：{root}")
+    return Path(os.path.realpath(root))
+
+
+def _safe_event_target(path: Path) -> tuple[Path, Path]:
+    """校验目标在 RECHECK_EVENTS_DIR 内且父目录没有符号链接。"""
+    root_real = _events_root_real()
+    target = Path(path)
+    if not target.is_absolute():
+        target = Path(os.path.abspath(target))
+    parent = target.parent
+    parent_real = Path(os.path.realpath(parent))
+    try:
+        parent_real.relative_to(root_real)
+    except ValueError as exc:
+        raise EventWriteRejected(f"拒绝写入事件目录之外：{target}") from exc
+    # 从配置路径往下逐层 lstat，任何一个父目录是符号链接都拒绝（防 webwatch 换目录）。
+    configured_root = Path(os.path.abspath(cfg.events_dir()))
+    try:
+        relative_parts = parent.absolute().relative_to(configured_root).parts
+    except ValueError as exc:
+        raise EventWriteRejected(f"拒绝写入事件目录之外：{target}") from exc
+    current = configured_root
+    for part in relative_parts:
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except OSError as exc:
+            raise EventWriteRejected(f"事件父目录不存在：{current}") from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise EventWriteRejected(f"事件路径包含符号链接：{current}")
+        if not stat.S_ISDIR(info.st_mode):
+            raise EventWriteRejected(f"事件父路径不是目录：{current}")
+    try:
+        info = os.lstat(target)
+    except OSError:
+        info = None
+    if info is not None:
+        if stat.S_ISLNK(info.st_mode):
+            raise EventWriteRejected(f"事件文件是符号链接，拒绝写入：{target}")
+        if not stat.S_ISREG(info.st_mode):
+            raise EventWriteRejected(f"事件路径不是普通文件：{target}")
+    return target, parent_real
+
+
+def write_event_preserving(path: Path, event: dict) -> None:
+    """原子写事件：随机临时名 + 路径校验，并保留原文件属主/权限。"""
+    target, directory = _safe_event_target(Path(path))
+    try:
+        info = os.lstat(target)
+        uid, gid = info.st_uid, info.st_gid
+        mode = stat.S_IMODE(info.st_mode)
     except OSError:
         uid = gid = None
         mode = 0o640
-    tmp = path.with_name(f".{path.name}.recheck-{os.getpid()}.tmp")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.recheck-", suffix=".tmp", dir=str(directory)
+    )
+    tmp = Path(tmp_name)
     try:
-        with open(tmp, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(event, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -820,23 +944,23 @@ def write_event_preserving(path: Path, event: dict) -> None:
             try:
                 os.chown(tmp, uid, gid)
             except OSError as exc:
-                LOG.error("保留事件属主失败 %s: %s", path, exc)
+                LOG.error("保留事件属主失败 %s: %s", target, exc)
                 raise
-        os.replace(tmp, path)
+        os.replace(tmp, target)
         try:
-            fd = os.open(directory, os.O_RDONLY)
+            dir_fd = os.open(directory, os.O_RDONLY)
             try:
-                os.fsync(fd)
+                os.fsync(dir_fd)
             finally:
-                os.close(fd)
+                os.close(dir_fd)
         except OSError:
             pass
     finally:
-        if tmp.exists():
-            try:
+        try:
+            if tmp.exists():
                 tmp.unlink()
-            except OSError:
-                pass
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -879,15 +1003,23 @@ def _release_lock(handle) -> None:
         pass
 
 
-def other_agent_running() -> bool:
-    """best-effort：探测本机是否已有 pi/Claude/opencode 任务在跑。"""
-    if os.name != "posix":
-        return False
-    try:
-        import subprocess
+AGENT_UNIT_PREFIX = "deepseek-recheck-agent-"
 
+
+def _agent_units_running() -> bool:
+    """只探测本服务自己启动的 deepseek-recheck-agent-* transient unit。"""
+    try:
         result = subprocess.run(
-            ["pgrep", "-af", r"/opt/agent/bin/agent|/opt/agent/bin/agent|opencode"],
+            [
+                "systemctl",
+                "list-units",
+                "--type=service",
+                "--state=running",
+                "--plain",
+                "--no-legend",
+                "--no-pager",
+                f"{AGENT_UNIT_PREFIX}*.service",
+            ],
             capture_output=True,
             text=True,
             timeout=5,
@@ -897,17 +1029,117 @@ def other_agent_running() -> bool:
         return False
     if result.returncode != 0:
         return False
-    own = str(os.getpid())
     for line in (result.stdout or "").splitlines():
-        parts = line.strip().split(None, 1)
-        if not parts:
-            continue
-        if parts[0] == own:
-            continue
-        # worker 自己启动 systemd-run 时命令行也含 claude 路径；只在启动前调用，
-        # 因此这里不需要排除子进程。
-        return True
+        parts = line.strip().split()
+        if parts and parts[0].startswith(AGENT_UNIT_PREFIX):
+            return True
     return False
+
+
+def other_agent_running() -> bool:
+    """探测是否已有本服务的 agent 在跑。
+
+    旧实现用全局 pgrep 匹配任意 外部 Agent 进程，会被本机其它任务
+    长期误判（线上日志 98 次 busy），也已不再使用。现在只看自己的
+    deepseek-recheck-agent-* transient unit 和 agent.lock。
+    """
+    if not _IS_POSIX:
+        return False
+    if _agent_units_running():
+        return True
+    lock = _acquire_lock(cfg.state_dir() / "agent.lock")
+    if lock is None:
+        return True
+    _release_lock(lock)
+    return False
+
+
+def _record_busy(queue: Queue, now: datetime, message: str) -> dict:
+    """记录「本轮被其它任务挡住」：计数落盘到 recheck_meta 并写进 state。
+
+    busy 不是一次复核尝试，绝不能增加 attempts；但连续 98 次静默跳过会让
+    复核长期停摆且监控看不见，所以累计次数、连续次数和最后时间都要可见，
+    连续超过阈值时走 6 小时冷却的邮件告警。
+    """
+    try:
+        total = max(0, int(queue.meta("busy_count") or 0)) + 1
+    except ValueError:
+        total = 1
+    try:
+        streak = max(0, int(queue.meta("busy_streak") or 0)) + 1
+    except ValueError:
+        streak = 1
+    queue.set_meta("busy_count", str(total))
+    queue.set_meta("busy_streak", str(streak))
+    queue.set_meta("last_busy_at", _iso(now))
+    LOG.warning("%s（连续 busy %s 次，累计 %s 次）", message, streak, total)
+    if streak == 1 or streak % 12 == 0:
+        _alert(
+            "复核被阻塞",
+            f"{message}；已连续跳过 {streak} 次、累计 {total} 次。请检查本服务的 deepseek-recheck-agent-* 任务与 agent.lock。",
+        )
+    return {
+        "status": "busy",
+        "busy_count": total,
+        "busy_streak": streak,
+        "message": message,
+    }
+
+
+def _reset_busy_streak(queue: Queue) -> None:
+    if queue.meta("busy_streak") not in ("", "0"):
+        queue.set_meta("busy_streak", "0")
+
+
+def _meta_int(queue: Queue, key: str) -> int:
+    try:
+        return max(0, int(queue.meta(key) or 0))
+    except ValueError:
+        return 0
+
+
+def _context_blocked_reason(job_dir: Path) -> str:
+    """从 job 的 context_report.json 读取阻断原因；只读，绝不改写该文件。"""
+    path = Path(job_dir) / "context_report.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "context_report.status=blocked（无法读取明细）"
+    if not isinstance(data, dict):
+        return "context_report.status=blocked（格式非法）"
+    gaps = [
+        f"{str(item.get('code') or 'GAP')}: {str(item.get('detail') or '')}".strip()
+        for item in data.get("gaps") or []
+        if isinstance(item, dict)
+    ]
+    return "；".join(gaps[:5]) or "context_report.status=blocked"
+
+
+def _record_context_blocked(
+    queue: Queue, now: datetime, event_id: str, reason: str
+) -> dict:
+    """记录上下文阻断：不改事件，落 blocked 终态，但必须在 state/告警里可见。"""
+    try:
+        total = max(0, int(queue.meta("context_blocked_count") or 0)) + 1
+    except ValueError:
+        total = 1
+    queue.set_meta("context_blocked_count", str(total))
+    queue.set_meta("last_context_blocked_at", _iso(now))
+    queue.set_meta("last_context_blocked_event", event_id)
+    queue.set_meta("last_context_blocked_reason", reason[:800])
+    LOG.error(
+        "复核上下文阻断 event_id=%s 累计=%s，未启动 agent：%s", event_id, total, reason
+    )
+    _alert(
+        "复核上下文阻断",
+        f"事件 {event_id} 的上下文状态为 blocked，本轮未启动 agent（已保留 queued）：{reason}",
+    )
+    return {
+        "status": "context_blocked",
+        "context_status": "blocked",
+        "context_blocked_count": total,
+        "error": reason,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1024,7 +1256,6 @@ def process_one(
             events_dir=event_path.parent,
             vault_dir=cfg.vault_dir(),
         )
-        recheck_agent.prepare_job_permissions(job_dir)
         result.update(
             {
                 "job_bytes": job_info["bytes"],
@@ -1040,7 +1271,26 @@ def process_one(
             job_info["digest"][:16],
             job_info["vault_available"],
         )
+        # 上下文硬闸门：context_report.status=blocked 时不能把残缺证据交给 agent；
+        # 落 blocked 终态，避免同一条事件无限占用队头。可由 --retry 手动重开。
+        # 只读 context_report.json，不改写它。
+        if str(job_info.get("context_status") or "") == "blocked":
+            reason = _context_blocked_reason(job_dir)
+            queue.mark_blocked(
+                event_id,
+                now=now,
+                error=f"context_blocked: {reason}"[:1000],
+                job_dir=str(job_dir),
+            )
+            blocked = _record_context_blocked(queue, now, event_id, reason)
+            LOG.warning(
+                "CONTEXT_BLOCKED event_id=%s digest=%s",
+                event_id,
+                str(job_info.get("context_digest") or "")[:16],
+            )
+            return {**result, **blocked}
 
+        recheck_agent.prepare_job_permissions(job_dir)
         # 重试时 out/ 会保留上一次现场；必须删掉旧 verdict，否则 agent 没写
         # 新文件时会把上一轮的结论当成这一轮的。
         try:
@@ -1057,6 +1307,9 @@ def process_one(
             run_result = runner.run(job_dir, event, timeout=cfg.agent_timeout())
         finally:
             _release_lock(agent_lock)
+        # 真实完成时间：必须在 agent 返回后重新取，不能复用 claim 时的 run start now，
+        # 否则队列 started_at == finished_at，实际耗时被记成 0。
+        finished_at = _now()
         duration = int(run_result.get("duration_seconds") or 0)
         verdict = run_result.get("verdict")
         if verdict is None:
@@ -1095,18 +1348,18 @@ def process_one(
             latest,
             verdict,
             apply_level=cfg.apply_level_enabled(),
-            now=now,
+            now=finished_at,
             job=job_dir.name,
             duration_seconds=duration,
             attempts=int(record.get("attempts") or 1),
             skip_quality=audit_quality_changed,
         )
-        notify_result = recheck_notify.notify_upgrade(latest, now_ts=int(now.timestamp()))
-        recheck_notify.apply_notification_result(latest, notify_result, now_iso=_iso(now))
+        notify_result = recheck_notify.notify_upgrade(latest, now_ts=int(finished_at.timestamp()))
+        recheck_notify.apply_notification_result(latest, notify_result, now_iso=_iso(finished_at))
         write_event_preserving(event_path, latest)
         queue.mark_done(
             event_id,
-            now=now,
+            now=finished_at,
             verdict_json=_compact_verdict_for_queue(verdict),
             job_dir=str(job_dir),
             last_error="；".join(notify_result.get("errors") or [])[:1000],
@@ -1405,6 +1658,13 @@ def status(queue: Queue) -> dict:
         "counts": queue.counts(),
         "baseline_at": queue.meta("baseline_at"),
         "last_scan_at": queue.meta("last_scan_at"),
+        "busy_count": _meta_int(queue, "busy_count"),
+        "busy_streak": _meta_int(queue, "busy_streak"),
+        "last_busy_at": queue.meta("last_busy_at"),
+        "context_blocked_count": _meta_int(queue, "context_blocked_count"),
+        "last_context_blocked_at": queue.meta("last_context_blocked_at"),
+        "last_context_blocked_event": queue.meta("last_context_blocked_event"),
+        "last_context_blocked_reason": queue.meta("last_context_blocked_reason"),
         "state": state,
         "recent": queue.rows(limit=10),
     }
@@ -1469,21 +1729,49 @@ def run_once(
         else:
             probe = agent_probe or other_agent_running
             if probe():
-                LOG.warning("检测到其它 pi/Claude/opencode 任务，本轮不启动 agent")
-                stats["job"] = {"status": "busy"}
+                stats["job"] = _record_busy(
+                    queue,
+                    now,
+                    "检测到本服务已有 deepseek-recheck-agent-* 任务或 agent.lock 被占用，本轮不启动 agent",
+                )
             else:
                 runner = runner or recheck_agent.ClaudeRunner()
-                stats["job"] = process_one(queue, runner, now=now)
+                job = process_one(queue, runner, now=now)
+                if job.get("status") == "busy":
+                    job.update(
+                        _record_busy(queue, now, "另一个 agent 正在运行，本轮未启动")
+                    )
+                elif job.get("status") == "context_blocked":
+                    # 已 mark_blocked 落终态，不再堵队列；记录到 state 但不让服务失败。
+                    stats["blocked"] = job
+                elif job.get("status") == "failed":
+                    # failed 是终态：服务必须以非零退出并写 state.last_error，
+                    # 不能像以前一样静默 exit 0（配合 mark_failed 的邮件告警）。
+                    stats["error"] = f"recheck failed: {job.get('error') or '未知原因'}"
+                else:
+                    _reset_busy_streak(queue)
+                stats["job"] = job
         stats["counts"] = queue.counts()
         if not dry_run:
             stats["cleanup"] = cleanup_all(queue, now=now)
+        blocked_error = str((stats.get("blocked") or {}).get("error") or "")
+        last_error = stats.get("error") or (
+            f"context_blocked: {blocked_error}" if blocked_error else ""
+        )
         if not dry_run:
             _write_state(
                 last_run=_iso(now),
                 last_scan_at=queue.meta("last_scan_at"),
                 counts=stats["counts"],
                 last_job=stats.get("job"),
-                last_error="" if not stats.get("error") else stats["error"],
+                busy_count=_meta_int(queue, "busy_count"),
+                busy_streak=_meta_int(queue, "busy_streak"),
+                last_busy_at=queue.meta("last_busy_at"),
+                context_blocked_count=_meta_int(queue, "context_blocked_count"),
+                last_context_blocked_at=queue.meta("last_context_blocked_at"),
+                last_context_blocked_event=queue.meta("last_context_blocked_event"),
+                last_context_blocked_reason=queue.meta("last_context_blocked_reason"),
+                last_error=last_error,
             )
         return stats
     finally:
@@ -1500,7 +1788,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="只读扫描，不建 job、不写队列、不启动 agent")
     parser.add_argument("--scan-only", action="store_true", help="只扫描入队，不处理")
     parser.add_argument("--enqueue", metavar="EVENT_ID", help="手工把一条事件加入队列")
-    parser.add_argument("--retry", metavar="EVENT_ID", help="把 failed 事件重置为 queued")
+    parser.add_argument("--retry", metavar="EVENT_ID", help="把 failed/blocked 事件重置为 queued")
     parser.add_argument("--revert", metavar="EVENT_ID", help="用 payload.recheck.from 回滚修正")
     parser.add_argument("--init-baseline", action="store_true", help="把当前事件标为 ignored 基线")
     parser.add_argument("--status", action="store_true", help="打印队列与最近状态")
@@ -1564,7 +1852,14 @@ def main(argv: list[str] | None = None) -> int:
             if not record:
                 print(f"error: 队列里没有事件 {args.retry}", file=sys.stderr)
                 return 1
-            queue._write(args.retry, status="queued", now=now, attempts=0, last_error="手工重试")
+            queue._write(
+                args.retry,
+                status="queued",
+                now=now,
+                attempts=0,
+                finished_at=None,
+                last_error="手工重试",
+            )
             print(json.dumps({"event_id": args.retry, "status": "queued"}, ensure_ascii=False))
             return 0
         if args.revert:

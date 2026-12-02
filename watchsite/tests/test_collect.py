@@ -208,7 +208,7 @@ class CollectTests(unittest.TestCase):
                     "signal_count": 1,
                     "changed_at": "2026-11-14T13:00:00+08:00",
                     "page_url": "https://chat.deepseek.com/",
-                    "archive_url": "https://example.com/chat/",
+                    "archive_url": "https://deepseek-monitor-archive.pages.dev/chat/",
                     "evidence": ["新增了一个按钮"],
                     "payload": {"target": "chat", "entry_id": "20261113_194139_abc"},
                 },
@@ -748,7 +748,7 @@ class CollectTests(unittest.TestCase):
             now=FIXED_NOW,
         )
         statuses = {item["source"]: item for item in batch["statuses"]}
-        for source in ("chat", "platform", "harness", "fingerprint"):
+        for source in ("chat", "platform", "harness", "app", "fingerprint"):
             self.assertEqual(statuses[source]["status"], "error", source)
             self.assertIn("事件目录", statuses[source]["detail"])
         self.assertTrue(batch["meta"]["collection_errors"])

@@ -12,6 +12,7 @@ import copy
 import json
 from datetime import datetime, timezone
 
+from . import public_text
 from . import recheck_config as cfg
 
 FIELD_LIMITS = {
@@ -75,19 +76,70 @@ def _level_gate(event: dict, verdict: dict, *, apply_level: bool) -> tuple[bool,
     return True, "证据门槛满足"
 
 
+def _evidence_version(event: dict) -> str:
+    """给复核记录留一个可追溯的证据版本；不依赖外部状态。"""
+    payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+    frontend = payload.get("frontend") if isinstance(payload.get("frontend"), dict) else {}
+    old_commit = str(frontend.get("old_commit") or "")
+    new_commit = str(frontend.get("new_commit") or "")
+    if old_commit or new_commit:
+        return f"{old_commit or '?'}->{new_commit or '?'}"[:200]
+    main_js = frontend.get("main_js") if isinstance(frontend.get("main_js"), dict) else {}
+    fallback = (
+        main_js.get("new_url")
+        or payload.get("commit_id")
+        or event.get("changed_at")
+        or event.get("id")
+        or ""
+    )
+    return str(fallback)[:200]
+
+
+def _require_clean_old_public_copy(event: dict, verdict: dict) -> None:
+    """confirmed+ok 时旧公共文案若有模糊措辞，必须给出非空替换。
+
+    这是“空文案保留旧句”的硬门禁：不能让 recheck 只改 quality 或不改文案，
+    却把原来的“具体可见效果尚待核对”留在页面上。
+    """
+    if str(verdict.get("verdict") or "") != "confirmed":
+        return
+    if str(verdict.get("quality") or "") != "ok":
+        return
+    missing: list[str] = []
+    for field in TEXT_FIELDS:
+        old_value = str(event.get(field) or "")
+        new_value = str(verdict.get(field) or "").strip()
+        if public_text.text_problem(old_value) and not new_value:
+            missing.append(field)
+    if missing:
+        raise ApplyError(
+            "confirmed+ok 但旧公共文案含模糊措辞，verdict 未提供替换："
+            + "、".join(missing)
+        )
+
+
 def _apply_text(event: dict, verdict: dict) -> list[str]:
     applied: list[str] = []
     if verdict.get("verdict") == "uncertain":
         return applied
+    if str(verdict.get("quality") or "") == "partial":
+        # partial 只能说明“证据不足、待核实”，不能往公共字段写任何结论。
+        return applied
+    # 先全部校验再落盘，避免 title 已改、summary 抛错时留下半截修改。
+    pending: list[tuple[str, str]] = []
     for field in TEXT_FIELDS:
         value = str(verdict.get(field) or "").strip()
         if not value:
             continue
-        limit = FIELD_LIMITS[field]
-        value = value[:limit]
+        value = value[: FIELD_LIMITS[field]]
+        problem = public_text.text_problem(value)
+        if problem:
+            raise ApplyError(f"{field} {problem}，拒绝写回")
         if value != str(event.get(field) or ""):
-            event[field] = value
-            applied.append(field)
+            pending.append((field, value))
+    for field, value in pending:
+        event[field] = value
+        applied.append(field)
     return applied
 
 
@@ -171,6 +223,7 @@ def apply_recheck(
         payload = {}
         event["payload"] = payload
     before = snapshot_fields(event)
+    _require_clean_old_public_copy(event, verdict)
     applied = _apply_text(event, verdict)
 
     quality_value = str(verdict.get("quality") or "").strip()
@@ -193,6 +246,13 @@ def apply_recheck(
         "state": "done",
         "at": _iso(now),
         "verdict": str(verdict.get("verdict") or ""),
+        "quality": quality_value,
+        "evidence_version": _evidence_version(event),
+        "for_title": "title" in applied,
+        "for_summary": "summary" in applied,
+        "for_impact": "impact" in applied,
+        "for_action": "action" in applied,
+        "for_fields": sorted(field for field in TEXT_FIELDS if field in applied),
         "confidence": str(verdict.get("confidence") or ""),
         "reason": str(verdict.get("reason") or "")[:cfg.MAX_REASON_CHARS],
         "basis": str(verdict.get("basis") or "")[:240],

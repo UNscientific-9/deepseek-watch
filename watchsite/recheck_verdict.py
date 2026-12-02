@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import public_text
 from . import recheck_config as cfg
 
 VERDICT_VALUES = ("confirmed", "contradicted", "uncertain")
@@ -22,7 +23,7 @@ FORBIDDEN_PUBLIC_TERMS = (
 )
 # 只拦内部路由/供应商标识；公开产品名（如页面上真的出现 DeepSeek V4）不拦。
 MODEL_NAME_RE = re.compile(
-    r"(example-provider|opencode|llm|example-model-b|group/|deepseek[-_ ]v4\.1[-_ ]flash)",
+    r"(example-provider|llm|example-model-b|your-model-id|group/)",
     re.I,
 )
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -52,7 +53,7 @@ def _text_list(value, *, limit: int, item_chars: int = cfg.MAX_TEXT_ITEM_CHARS) 
     return out
 
 
-def _public_text_problem(text: str, label: str) -> str:
+def _internal_text_problem(text: str, label: str) -> str:
     lowered = str(text or "").lower()
     if CONTROL_RE.search(lowered):
         return f"{label} 含控制字符"
@@ -63,6 +64,15 @@ def _public_text_problem(text: str, label: str) -> str:
     if match:
         return f"{label} 含模型/内部名称「{match.group(0)}」"
     return ""
+
+
+def _public_text_problem(text: str, label: str) -> str:
+    """内部术语 + 公共模糊措辞；public_text 是独立模块，便于别的链路复用。"""
+    problem = _internal_text_problem(text, label)
+    if problem:
+        return problem
+    vague = public_text.text_problem(text)
+    return f"{label} {vague}" if vague else ""
 
 
 def _allowed_host(host: str, allowed: tuple[str, ...]) -> bool:
@@ -114,6 +124,9 @@ def _evidence(value, allowed: tuple[str, ...]) -> list[dict]:
             raise VerdictError("evidence.finding 太短，必须写具体发现")
         if CONTROL_RE.search(finding):
             raise VerdictError("evidence.finding 含控制字符")
+        vague = public_text.text_problem(finding)
+        if vague:
+            raise VerdictError(f"evidence.finding {vague}")
         out.append({"url": url, "finding": finding})
         if len(out) >= cfg.MAX_EVIDENCE_ITEMS:
             break
@@ -191,8 +204,10 @@ def validate_verdict(
         raise VerdictError("uncertain 时 quality 必须是 partial")
     if verdict == "contradicted" and quality != "repaired":
         raise VerdictError("contradicted 时 quality 必须是 repaired")
-    if verdict == "confirmed" and quality not in ("ok", "internal", "partial"):
-        raise VerdictError("confirmed 时 quality 只能是 ok/internal/partial")
+    if verdict == "confirmed" and quality == "partial":
+        raise VerdictError("confirmed 与 partial 不能同时出现；关键材料不足时应输出 uncertain+partial")
+    if verdict == "confirmed" and quality not in ("ok", "internal"):
+        raise VerdictError("confirmed 时 quality 只能是 ok/internal")
 
     try:
         current_level = max(0, min(3, int(event.get("level") or 0)))
@@ -214,10 +229,13 @@ def validate_verdict(
     if problem:
         raise VerdictError(problem)
     basis = _text(data.get("basis"), 240) or reason[:240]
-    problem = _public_text_problem(basis, "basis")
+    problem = _internal_text_problem(basis, "basis")
     if problem:
         # basis 会显示在详情页；含内部术语时退回 reason，不因此作废整次复核。
         basis = reason[:240]
+    vague = public_text.text_problem(basis)
+    if vague:
+        raise VerdictError(f"basis {vague}")
 
     evidence = _evidence(data.get("evidence"), allowed_hosts or cfg.allowed_hosts())
     checks = _text_list(data.get("checks"), limit=cfg.MAX_TEXT_LIST_ITEMS)
