@@ -15,21 +15,25 @@ import urllib.parse
 from collections import Counter
 from pathlib import Path
 
+from .events import iso, now_utc
 from .extract import sha256_bytes
 from .frontend_runtime import (
     _KEY_RE,
     api_paths,
     chunk_urls,
     cjk_strings,
+    class_tokens,
     code_diff_pieces,
     code_diff_snippets,
     css_chunk_url,
     css_rules,
+    dom_attrs,
     filename_hash,
     i18n_keys,
     i18n_values,
     logical_name,
     runtime_map,
+    string_literals,
 )
 from .safe_fetch import ACCEPT_ANY, fetch
 
@@ -85,6 +89,21 @@ def _read_cache(cache_dir: Path | None, url: str) -> bytes:
         return _cache_path(cache_dir, url).read_bytes()
     except OSError:
         return b""
+
+
+def _cache_matches_item(cache_dir: Path | None, item: dict | None) -> bool:
+    """缓存正文是否正好是这一侧清单里的旧内容（稳定 URL 才需要校验）。"""
+    if cache_dir is None or not isinstance(item, dict):
+        return False
+    expected = str(item.get("hash") or "")
+    url = str(item.get("url") or "")
+    if not expected or not url:
+        return False
+    cached = _read_cache(cache_dir, url)
+    if not cached:
+        return False
+    digest = sha256_bytes(cached)
+    return digest == expected or digest[:16] == expected[:16]
 
 
 def _write_cache(cache_dir: Path | None, url: str, body: bytes) -> None:
@@ -198,11 +217,33 @@ def _url_kind(url: str) -> str:
     return "other"
 
 
-def _entry(url: str, *, role: str, name: str = "", digest: str = "") -> dict:
+def _entry(
+    url: str,
+    *,
+    role: str,
+    name: str = "",
+    digest: str = "",
+    content: bytes | None = None,
+) -> dict:
+    """资源清单条目。
+
+    稳定 URL（文件名里没有构建哈希）不能拿 URL 的 sha256 当内容指纹，
+    否则同 URL 内容变化永远进不了 changed；调用方拿到正文后把 content
+    传入，这里优先用正文 sha256。带哈希的 URL 仍用文件名哈希，避免部署
+    本轮后所有主包都被误判为「内容变化」。
+    """
+    if digest:
+        fingerprint = digest
+    elif filename_hash(url):
+        fingerprint = filename_hash(url)
+    elif content is not None:
+        fingerprint = sha256_bytes(content)[:16]
+    else:
+        fingerprint = sha256_bytes(url.encode("utf-8"))[:16]
     return {
         "key": f"{_url_kind(url)}:{name or logical_name(url)}",
         "url": url,
-        "hash": digest or filename_hash(url) or sha256_bytes(url.encode("utf-8"))[:16],
+        "hash": fingerprint,
         "kind": _url_kind(url),
         "role": role,
         "name": name or logical_name(url),
@@ -253,10 +294,12 @@ def _load_main_js(
     parsed_maps: list[dict] = []
     texts: list[str] = []
     urls: list[str] = []
+    content_digests: dict[str, str] = {}
     errors: list[str] = []
     for url in candidates[:10]:
         try:
-            body = _fetch_bytes(url, cache_dir)
+            # 稳定 URL（无文件名哈希）每次都必须拿实时正文；缓存只对带哈希 URL 可靠。
+            body = _fetch_bytes(url, cache_dir, use_cache=bool(filename_hash(url)))
             text = body.decode("utf-8", "replace")
         except Exception as exc:  # noqa: BLE001 - 单个资源失败不阻塞整轮
             errors.append(f"{url.rsplit('/', 1)[-1]}: {type(exc).__name__}")
@@ -266,11 +309,13 @@ def _load_main_js(
             parsed_maps.append(maps)
             texts.append(text)
             urls.append(url)
+            content_digests[url] = sha256_bytes(body)[:16]
     merged = _merge_runtime_maps(parsed_maps)
     info = {
         "required_entry": required_entry,
         "candidates": len(candidates),
         "main_urls": urls[:5],
+        "content_digests": content_digests,
         "errors": errors[:5],
     }
     return (urls[0] if urls else ""), "\n".join(texts), merged, info
@@ -324,11 +369,25 @@ def build_frontend_snapshot(
         dedup.setdefault(item["key"], item)
     manifest = list(dedup.values())
     main_css_url = str((page.get("styles") or [""])[0] or "")
+    css_body = b""
     try:
         if main_css_url:
-            _fetch_bytes(main_css_url, cache_dir)
+            # 稳定 URL（无内容哈希）的本地缓存可能是上一版正文，必须绕过缓存。
+            css_body = _fetch_bytes(
+                main_css_url, cache_dir, use_cache=bool(filename_hash(main_css_url))
+            )
     except Exception:  # noqa: BLE001 - CSS 抓取失败由证据层标 baseline_missing
         pass
+    # 稳定 URL（如 /main.js、/main.css 不带哈希）用正文 sha256 做指纹，
+    # 否则 URL 不变时内容变化永远检测不到；带哈希 URL 保持文件名哈希。
+    for item in manifest:
+        url = str(item.get("url") or "")
+        if filename_hash(url):
+            continue
+        if url in main_info.get("content_digests", {}):
+            item["hash"] = main_info["content_digests"][url]
+        elif url == main_css_url and css_body:
+            item["hash"] = sha256_bytes(css_body)[:16]
     build_meta = extract_build_meta(main_js_text) if main_js_text else {}
     previous_front = previous.get("frontend") if isinstance(previous, dict) else None
     health = "ok"
@@ -343,6 +402,7 @@ def build_frontend_snapshot(
                 "资源清单数量骤减，按快照不完整处理"
             )
     snapshot = {
+        "checked_at": iso(now_utc()),
         "engine": "rspack" if (maps.get("js") or maps.get("css")) else "html",
         "manifest": manifest,
         "main_js_url": main_js_url,
@@ -364,6 +424,8 @@ def build_frontend_snapshot(
         label=str(target.get("label") or source),
         old_commit=str((previous or {}).get("commit_id") or ""),
         new_commit=str((page.get("meta") or {}).get("commit-id") or ""),
+        old_snapshot_at=str((previous or {}).get("checked_at") or ""),
+        new_snapshot_at=str(snapshot.get("checked_at") or ""),
         vault=vault,
     )
     _prune_cache(cache_dir)
@@ -409,12 +471,189 @@ def main_code_snippets(old_text: str, new_text: str, *, limit: int = 3) -> list[
     """
     if not old_text or not new_text:
         return []
-    return code_diff_snippets(
-        _strip_build_meta(old_text),
-        _strip_build_meta(new_text),
+    old_clean = _strip_build_meta(old_text)
+    new_clean = _strip_build_meta(new_text)
+    pieces = code_diff_pieces(old_clean, new_clean, limit=max(limit * 6, 20))["added"]
+    return _priority_code_snippets(
+        new_clean,
+        pieces,
+        ("className", "aria-", "placeholder", "onClick", "class="),
         limit=limit,
         width=320,
     )
+
+
+def _snippet_for_piece(text: str, piece: str, *, width: int = 320) -> str:
+    index = (text or "").find(piece)
+    if index < 0:
+        return ""
+    begin = max(0, index - width // 2)
+    return "…" + text[begin : index + len(piece) + width // 2] + "…"
+
+
+def _priority_code_snippets(
+    text: str,
+    pieces: list[str],
+    keywords: tuple[str, ...],
+    *,
+    limit: int = 3,
+    width: int = 320,
+) -> list[str]:
+    """优先保留含 i18n key / className / aria / placeholder / onClick 的短片段。
+
+    旧实现按长度取前 3，长片段（登录时间、退出队列）会把短而重要的删除
+    （deleteAccountNoMoneyBackTitle/Desc）挤出预算。这里先按关键词命中
+    分组，命中组内短片段优先，其余仍按长度倒序。
+    """
+
+    def rank(piece: str) -> tuple[int, int]:
+        hit = any(keyword and keyword in piece for keyword in keywords)
+        return (0, len(piece)) if hit else (1, -len(piece))
+
+    out: list[str] = []
+    for piece in sorted(pieces, key=rank):
+        snippet = _snippet_for_piece(text, piece, width=width)
+        if snippet and snippet not in out:
+            out.append(snippet)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _human_literal(value: str) -> bool:
+    """判断字符串字面量是否像用户文案，过滤 URL/哈希/纯符号。"""
+    text = (value or "").strip()
+    if len(text) < 2:
+        return False
+    if re.search(r"[\u4e00-\u9fff]", text):
+        return True
+    if len(text) < 6 or re.fullmatch(r"[0-9a-fA-F_-]+", text):
+        return False
+    if text.startswith(("http://", "https://", "/", "./", "../", "data:")):
+        return False
+    return bool(re.search(r"[A-Za-z]", text) and " " in text)
+
+
+def _semantic_changes(
+    old_text: str,
+    new_text: str,
+    *,
+    file_name: str,
+    removed_refs: list[dict],
+    added_refs: list[dict],
+    literals_added: list[str],
+    literals_removed: list[str],
+    class_added: list[str],
+    class_removed: list[str],
+    attrs_added: list[str],
+    attrs_removed: list[str],
+) -> list[dict]:
+    """把可读的语义变化整理成稳定列表，供复核上下文/站点展示。
+
+    只收录能落到用户/界面上的事实：i18n 引用增删、className 逻辑变化、
+    可见字符串、DOM 属性、类名集合变化。minifier 变量改名不进这里。
+    """
+    changes: list[dict] = []
+    seen: set[tuple] = set()
+
+    def add(item: dict) -> None:
+        identity = (
+            item.get("key")
+            or item.get("token")
+            or item.get("value")
+            or tuple(item.get("tokens") or [])
+            or item.get("new")
+        )
+        marker = (item.get("type"), item.get("change"), identity)
+        if marker in seen:
+            return
+        seen.add(marker)
+        changes.append(item)
+
+    for ref in removed_refs:
+        add(
+            {
+                "type": "i18n_ref",
+                "change": "removed",
+                "key": ref.get("key", ""),
+                "file": ref.get("file") or file_name,
+                "values": list(ref.get("values") or [])[:2],
+                "old_refs": int(ref.get("old_refs") or 0),
+                "new_refs": int(ref.get("new_refs") or 0),
+            }
+        )
+    for ref in added_refs:
+        add(
+            {
+                "type": "i18n_ref",
+                "change": "added",
+                "key": ref.get("key", ""),
+                "file": ref.get("file") or file_name,
+                "values": list(ref.get("values") or [])[:2],
+                "old_refs": int(ref.get("old_refs") or 0),
+                "new_refs": int(ref.get("new_refs") or 0),
+            }
+        )
+
+    # className 逻辑变化：旧代码是条件拼接、新代码是固定类名（或反过来）。
+    pieces = code_diff_pieces(old_text, new_text, limit=80)
+    removed_class_pieces = [
+        piece for piece in pieces.get("removed") or [] if "className" in piece or "class:" in piece
+    ]
+    added_class_pieces = [
+        piece for piece in pieces.get("added") or [] if "className" in piece or "class:" in piece
+    ]
+    paired_added: set[int] = set()
+    for old_piece in removed_class_pieces:
+        old_tokens = class_tokens(old_piece)
+        for index, new_piece in enumerate(added_class_pieces):
+            if index in paired_added:
+                continue
+            common = old_tokens & class_tokens(new_piece)
+            if not common:
+                continue
+            paired_added.add(index)
+            add(
+                {
+                    "type": "class_name",
+                    "change": "changed",
+                    "tokens": sorted(common),
+                    "file": file_name,
+                    "old": old_piece[:300],
+                    "new": new_piece[:300],
+                }
+            )
+            break
+    for index, new_piece in enumerate(added_class_pieces):
+        if index in paired_added:
+            continue
+        tokens = class_tokens(new_piece)
+        if tokens:
+            add(
+                {
+                    "type": "class_name",
+                    "change": "added",
+                    "tokens": sorted(tokens),
+                    "file": file_name,
+                    "new": new_piece[:300],
+                }
+            )
+
+    for token in class_added:
+        add({"type": "class_token", "change": "added", "token": token, "file": file_name})
+    for token in class_removed:
+        add({"type": "class_token", "change": "removed", "token": token, "file": file_name})
+    for value in literals_added:
+        if _human_literal(value):
+            add({"type": "string_literal", "change": "added", "value": value[:300], "file": file_name})
+    for value in literals_removed:
+        if _human_literal(value):
+            add({"type": "string_literal", "change": "removed", "value": value[:300], "file": file_name})
+    for name in attrs_added:
+        add({"type": "dom_attr", "change": "added", "value": name, "file": file_name})
+    for name in attrs_removed:
+        add({"type": "dom_attr", "change": "removed", "value": name, "file": file_name})
+    return changes[:40]
 
 
 _REF_BOUNDARY = r"(?<![A-Za-z0-9_$.])"
@@ -590,7 +829,16 @@ def _removed_i18n_refs(
     new_generic, new_scoped, new_broad, new_bound = _reference_scope(new_text, keys)
     out: list[dict] = []
     for key in sorted(keys):
-        if key in old_bound and key in new_bound:
+        # 只有「两侧都能绑定到语言包对象、且至少一侧真的统计到 scoped 引用」
+        # 才用 scoped 计数；否则（hook 返回语言包、解构别名等）回退到全量
+        # 引用计数。真实 11-25 主包里 n.deleteAccountNoMoneyBackTitle 就是
+        # 典型场景：词条定义在 a={...}，引用在 n=v() 上，scoped 恒为 0。
+        scoped_usable = (
+            key in old_bound
+            and key in new_bound
+            and (int(old_scoped.get(key, 0)) or int(new_scoped.get(key, 0)))
+        )
+        if scoped_usable:
             old_count = int(old_scoped.get(key, 0))
             new_count = int(new_scoped.get(key, 0))
             # 压缩变量会被其它作用域复用；只有语言包上的引用和全量引用
@@ -598,8 +846,8 @@ def _removed_i18n_refs(
             if old_count <= new_count or int(old_broad.get(key, 0)) <= int(new_broad.get(key, 0)):
                 continue
         else:
-            old_count = int(old_generic.get(key, 0))
-            new_count = int(new_generic.get(key, 0))
+            old_count = int(old_broad.get(key, 0)) or int(old_generic.get(key, 0))
+            new_count = int(new_broad.get(key, 0)) or int(new_generic.get(key, 0))
             if old_count <= new_count:
                 continue
         values = _ordered_values(old_values.get(key) or new_values.get(key) or [])
@@ -630,14 +878,19 @@ def _added_i18n_refs(
     new_generic, new_scoped, new_broad, new_bound = _reference_scope(new_text, keys)
     out: list[dict] = []
     for key in sorted(keys):
-        if key in old_bound and key in new_bound:
+        scoped_usable = (
+            key in old_bound
+            and key in new_bound
+            and (int(old_scoped.get(key, 0)) or int(new_scoped.get(key, 0)))
+        )
+        if scoped_usable:
             old_count = int(old_scoped.get(key, 0))
             new_count = int(new_scoped.get(key, 0))
             if new_count <= old_count or int(new_broad.get(key, 0)) <= int(old_broad.get(key, 0)):
                 continue
         else:
-            old_count = int(old_generic.get(key, 0))
-            new_count = int(new_generic.get(key, 0))
+            old_count = int(old_broad.get(key, 0)) or int(old_generic.get(key, 0))
+            new_count = int(new_broad.get(key, 0)) or int(new_generic.get(key, 0))
             if new_count <= old_count:
                 continue
         values = _ordered_values(new_values.get(key) or old_values.get(key) or [])
@@ -712,6 +965,8 @@ def build_evidence(
     label: str,
     old_commit: str = "",
     new_commit: str = "",
+    old_snapshot_at: str = "",
+    new_snapshot_at: str = "",
     vault=None,
 ) -> dict | None:
     """比较两版前端快照；没有上一版或没有变化时返回 None。"""
@@ -751,6 +1006,7 @@ def build_evidence(
         item: dict | None,
         *,
         cache_fallback: bool,
+        use_cache: bool = True,
         use_vault: bool = False,
         vault_first: bool = True,
     ) -> tuple[str, int]:
@@ -762,18 +1018,19 @@ def build_evidence(
         if budget < MAX_TOTAL_BYTES:
             try:
                 body = (
-                    _fetch_bytes(url, cache_dir)
+                    _fetch_bytes(url, cache_dir, use_cache=use_cache)
                     if vault is None
                     else _fetch_bytes(
                         url,
                         cache_dir,
+                        use_cache=use_cache,
                         vault=vault,
                         use_vault=use_vault,
                         vault_first=vault_first,
                     )
                 )
             except Exception:  # noqa: BLE001
-                body = _read_cache(cache_dir, url) if cache_fallback else b""
+                body = _read_cache(cache_dir, url) if (cache_fallback and use_cache) else b""
         if not body:
             return "", 0
         # 预算在抓取前就检查，超出的文件直接丢弃，不进入解码 / 对比，
@@ -786,11 +1043,32 @@ def build_evidence(
         return body.decode("utf-8", "replace"), len(body)
 
     def fetch_pair(old_item: dict | None, new_item: dict | None) -> tuple[str, int, str, int]:
+        old_url = str((old_item or {}).get("url") or "")
+        new_url = str((new_item or {}).get("url") or "")
+        same_url = bool(old_url) and old_url == new_url
+        # 本地缓存只对「文件名带内容哈希」的 URL 可靠（内容不变，缓存即正文）。
+        # 稳定 URL（main.js / main.css 不带哈希）的缓存可能是上一轮或本轮刚抓的
+        # 新版正文：旧侧读了会把新版当旧版，新侧读了会被旧正文顶替，两侧都必须
+        # 绕过缓存。带哈希且新旧不同 URL 时才允许用缓存省一次下载。
+        # 旧侧只有在缓存能对上旧清单 hash 时才能用缓存：稳定 URL 的缓存常常
+        # 已经是本轮刚抓到的新正文，直接读会把新版当旧版。
+        old_cache = (
+            bool(filename_hash(old_url)) and not same_url
+        ) or (same_url and _cache_matches_item(cache_dir, old_item))
+        new_cache = bool(filename_hash(new_url)) and not same_url
         old_text, old_size = fetch_one(
-            old_item, cache_fallback=True, use_vault=True, vault_first=True
+            old_item,
+            cache_fallback=old_cache,
+            use_cache=old_cache,
+            use_vault=True,
+            vault_first=True,
         )
         new_text, new_size = fetch_one(
-            new_item, cache_fallback=False, use_vault=True, vault_first=False
+            new_item,
+            cache_fallback=new_cache,
+            use_cache=new_cache,
+            use_vault=True,
+            vault_first=False,
         )
         return old_text, old_size, new_text, new_size
 
@@ -842,16 +1120,21 @@ def build_evidence(
     removed_i18n_refs: list[dict] = []
     added_i18n_refs: list[dict] = []
     file_diffs: list[dict] = []
+    main_old_clean = _strip_build_meta(old_main_text) if main_pair_ok else ""
+    main_new_clean = _strip_build_meta(new_main_text) if main_pair_ok else ""
     if main_pair_ok:
         main_name = str((main_new or {}).get("name") or "main.js")
-        diff = _file_diff(
-            _strip_build_meta(old_main_text),
-            _strip_build_meta(new_main_text),
-            main_name,
-            "js",
-        )
+        diff = _file_diff(main_old_clean, main_new_clean, main_name, "js")
         if diff:
             file_diffs.append(diff)
+        # 主包 entry 不在 changed chunks 循环里，但真实 11-25 的注销提示删除
+        # 就发生在 main.js：词条还在语言包、只是界面不再引用。
+        for entry in _removed_i18n_refs(main_old_clean, main_new_clean, file_name=main_name):
+            if entry not in removed_i18n_refs:
+                removed_i18n_refs.append(entry)
+        for entry in _added_i18n_refs(main_old_clean, main_new_clean, file_name=main_name):
+            if entry not in added_i18n_refs:
+                added_i18n_refs.append(entry)
 
     i18n_checked = 0
     i18n_added: dict[str, int] = {}
@@ -1053,6 +1336,68 @@ def build_evidence(
                     "api": removed_apis,
                 }
 
+    # 用户可见语义抽取：字符串字面量 / CSS 类名 / DOM 属性。这些字段跨
+    # 主包与已核对分片汇总；只有两侧都有正文时才做集合差，不拿单边猜。
+    js_pairs = [entry for entry in changed_chunk_texts if entry["item"].get("kind") == "js"]
+    literal_old: set[str] = set()
+    literal_new: set[str] = set()
+    if main_pair_ok:
+        literal_old |= string_literals(main_old_clean)
+        literal_new |= string_literals(main_new_clean)
+    for entry in js_pairs:
+        literal_old |= string_literals(entry["old"])
+        literal_new |= string_literals(entry["new"])
+    string_literals_added = [value[:200] for value in sorted(literal_new - literal_old)[:30]]
+    string_literals_removed = [value[:200] for value in sorted(literal_old - literal_new)[:30]]
+
+    class_old: set[str] = set()
+    class_new: set[str] = set()
+    if main_pair_ok:
+        class_old |= class_tokens(main_old_clean)
+        class_new |= class_tokens(main_new_clean)
+    for entry in js_pairs:
+        class_old |= class_tokens(entry["old"])
+        class_new |= class_tokens(entry["new"])
+    class_tokens_added = sorted(class_new - class_old)[:30]
+    class_tokens_removed = sorted(class_old - class_new)[:30]
+
+    attr_old: set[str] = set()
+    attr_new: set[str] = set()
+    if main_pair_ok:
+        attr_old |= dom_attrs(main_old_clean)
+        attr_new |= dom_attrs(main_new_clean)
+    for entry in js_pairs:
+        attr_old |= dom_attrs(entry["old"])
+        attr_new |= dom_attrs(entry["new"])
+    dom_attrs_added = sorted(attr_new - attr_old)[:30]
+    dom_attrs_removed = sorted(attr_old - attr_new)[:30]
+
+    semantic_changes = _semantic_changes(
+        main_old_clean,
+        main_new_clean,
+        file_name=str((main_new or {}).get("name") or "main.js"),
+        removed_refs=removed_i18n_refs,
+        added_refs=added_i18n_refs,
+        literals_added=string_literals_added,
+        literals_removed=string_literals_removed,
+        class_added=class_tokens_added,
+        class_removed=class_tokens_removed,
+        attrs_added=dom_attrs_added,
+        attrs_removed=dom_attrs_removed,
+    )
+    # 类名总表用于展示「本次涉及哪些类」；把语义变化里点名的类排前面，
+    # 否则一千多个类名按字母序截断会把 ds-login-devices__tag--blue 挤掉。
+    diff_class_tokens = {
+        token
+        for change in semantic_changes
+        if change.get("type") == "class_name"
+        for token in change.get("tokens") or []
+    }
+    class_tokens_all = sorted(
+        class_old | class_new,
+        key=lambda token: (0 if token in diff_class_tokens else 1, token),
+    )[:80]
+
     snippets: list[str] = []
     for value in api_added[:3] + cjk_added[:3]:
         found = _snippets(new_main_text, value, limit=1) or _snippets(chunk_new_blob, value, limit=1)
@@ -1087,10 +1432,17 @@ def build_evidence(
     # 同一套语句片段切分反过来跑一遍，就能拿到被删掉的代码上下文。
     removed_code_snippets: list[dict] = []
     if main_pair_ok:
-        for snippet in code_diff_snippets(
-            _strip_build_meta(new_main_text), _strip_build_meta(old_main_text)
+        main_name = str((main_new or {}).get("name") or "main.js")
+        priority_terms = tuple(
+            str(ref.get("key") or "")
+            for ref in removed_i18n_refs
+            if str(ref.get("file") or "") == main_name
+        ) + ("className", "aria-", "placeholder", "onClick", "class=")
+        removed_pieces = code_diff_pieces(main_old_clean, main_new_clean, limit=200)["removed"]
+        for snippet in _priority_code_snippets(
+            main_old_clean, removed_pieces, priority_terms, limit=4, width=320
         ):
-            removed_code_snippets.append({"file": "main.js", "text": snippet})
+            removed_code_snippets.append({"file": main_name, "text": snippet})
     for entry in changed_chunk_texts[:3]:
         for snippet in code_diff_snippets(entry["new"], entry["old"]):
             removed_code_snippets.append(
@@ -1165,8 +1517,33 @@ def build_evidence(
         if fetched >= MAX_CHANGED_FILES or budget >= MAX_TOTAL_BYTES:
             mark_truncated("取证预算在核对 CSS 分片时耗尽")
             break
-        old_css, _ = fetch_one({"url": old_url}, cache_fallback=True, use_vault=True, vault_first=True)
-        new_css, _ = fetch_one({"url": new_url}, cache_fallback=False, use_vault=True, vault_first=False)
+        css_same_url = old_url == new_url
+        old_css_entry = next(
+            (
+                item
+                for item in old.get("manifest") or []
+                if str(item.get("url") or "") == old_url
+            ),
+            None,
+        )
+        old_cache = (
+            bool(filename_hash(old_url)) and not css_same_url
+        ) or (css_same_url and _cache_matches_item(cache_dir, old_css_entry))
+        new_cache = bool(filename_hash(new_url)) and not css_same_url
+        old_css, _ = fetch_one(
+            {"url": old_url},
+            cache_fallback=old_cache,
+            use_cache=old_cache,
+            use_vault=True,
+            vault_first=True,
+        )
+        new_css, _ = fetch_one(
+            {"url": new_url},
+            cache_fallback=new_cache,
+            use_cache=new_cache,
+            use_vault=True,
+            vault_first=False,
+        )
         if not old_css or not new_css:
             continue
         css_rule_changes["checked"] += 1
@@ -1185,6 +1562,15 @@ def build_evidence(
     css_rule_changes["added"] = css_rule_changes["added"][:20]
     css_rule_changes["removed"] = css_rule_changes["removed"][:20]
 
+    # 快照身份：优先用调用方传入的 checked_at，其次用快照对象里已存的 id；
+    # 都没有就留空，不能编造时间。
+    old_snapshot_at = str(
+        old_snapshot_at or old.get("checked_at") or old.get("snapshot_id") or old.get("id") or ""
+    )[:40]
+    new_snapshot_at = str(
+        new_snapshot_at or new.get("checked_at") or new.get("snapshot_id") or new.get("id") or ""
+    )[:40]
+
     changed_files = [
         {
             "key": item.get("key"),
@@ -1197,8 +1583,8 @@ def build_evidence(
         for item in changed[:40]
     ]
     return {
-        # 控制字段放最前：ai._prompt_for 目前从开头截断 30k 字符，证据不全的
-        # 标志（truncated/baseline_missing）和计数必须先于大列表被序列化。
+        # 控制字段放最前：ai._prompt_for 超过 30k 时会把控制区单独保留，
+        # 证据不全的标志（truncated/baseline_missing）和计数必须先于大列表被序列化。
         "truncated": truncated,
         "baseline_missing": baseline_missing,
         "truncation_reasons": truncation_reasons[:8],
@@ -1209,8 +1595,24 @@ def build_evidence(
             "changed": len(changed),
             "unchanged": max(0, len(new_map) - len(changed) - len(added)),
         },
+        # 语义变化放控制字段之后的第一位：ai._prompt_for 截断时优先保留，
+        # 避免模型只看到 19/24 条 minifier 噪声却看不到真正的两类变化。
+        "semantic_changes": semantic_changes,
         "chunk_changes": chunk_changes,
         "css_rule_changes": css_rule_changes,
+        # 快照身份：优先取传入快照的 checked_at / 已存 id；没有就留空，不能编造。
+        "old_snapshot_at": old_snapshot_at,
+        "new_snapshot_at": new_snapshot_at,
+        **(
+            {"old_snapshot_complete": bool(old.get("manifest_complete"))}
+            if "manifest_complete" in old
+            else {}
+        ),
+        **(
+            {"new_snapshot_complete": bool(new.get("manifest_complete"))}
+            if "manifest_complete" in new
+            else {}
+        ),
         "i18n": {
             "checked": i18n_checked,
             "changed_chunks": sum(1 for item in changed if item.get("role") == "chunk"),
@@ -1241,6 +1643,13 @@ def build_evidence(
         "api_removed": api_removed[:30],
         "cjk_added": cjk_added[:30],
         "cjk_removed": cjk_removed[:30],
+        "string_literals_added": string_literals_added,
+        "string_literals_removed": string_literals_removed,
+        "class_tokens": class_tokens_all,
+        "class_tokens_added": class_tokens_added,
+        "class_tokens_removed": class_tokens_removed,
+        "dom_attrs_added": dom_attrs_added,
+        "dom_attrs_removed": dom_attrs_removed,
         "upper_added": upper_added[:30],
         "css_vars_added": vars_added[:30],
         "changed_code_snippets": changed_code_snippets[:6],

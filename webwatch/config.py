@@ -30,10 +30,35 @@ DSH_GITHUB_API = "https://api.github.com"
 DSH_GITHUB_REPO = "deepseek-ai/deepseek-harness"
 DSH_NPM_REGISTRY = "https://registry.npmjs.org"
 DSH_NPM_PACKAGE = "@deepseek-ai/dsh"
-DSH_DESKTOP_FEED_BASE = "https://download.deepseek.com/dsh-desk/feeds/win-x64"
+# DSH 桌面端（Electron）官方更新清单的根目录。安装包内的 app-update.yml
+# 就是指向这里；Windows 用 stable.yml / nightly.yml，Mac arm64 用
+# stable-mac.yml / nightly-mac.yml（官方仓库 apps/desktop/README.zh.md 的更新一节）。
+DSH_DESKTOP_FEED_ROOT = "https://download.deepseek.com/dsh-desk/feeds"
+DSH_DESKTOP_FEEDS = (
+    ("win-x64", "stable", "stable.yml"),
+    ("win-x64", "nightly", "nightly.yml"),
+    ("mac-arm64", "stable", "stable-mac.yml"),
+    ("mac-arm64", "nightly", "nightly-mac.yml"),
+)
 DSH_ALLOWED_HOSTS = (
     "api.github.com",
     "registry.npmjs.org",
+    "download.deepseek.com",
+)
+
+# DeepSeek 手机 App 的官方 / 官方分发渠道。
+# App Store 与国内安卓应用商店都是官方开发者账号；官方 APK 直链用于取安装包
+# 的最后更新时间（HEAD，不下载 22 MB 安装包）。这些域名只在
+# webwatch/app_updates.py 里通过 safe_fetch(allowed_hosts=...) 使用。
+APP_IOS_APP_ID = "6737597349"
+APP_IOS_URL = "https://apps.apple.com/cn/app/id6737597349"
+APP_TENCENT_URL = "https://sj.qq.com/appdetail/com.deepseek.chat"
+APP_XIAOMI_URL = "https://app.mi.com/details?id=com.deepseek.chat"
+APP_APK_URL = "https://download.deepseek.com/apk/deepseek.apk"
+APP_ALLOWED_HOSTS = (
+    "apps.apple.com",
+    "sj.qq.com",
+    "app.mi.com",
     "download.deepseek.com",
 )
 

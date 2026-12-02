@@ -91,8 +91,8 @@ class BalanceTests(unittest.TestCase):
         events_dir = state_dir / "events"
         future = "2099-01-01T00:00:00+08:00"
         (state_dir / "state.json").write_text(
-            '{"schedule": {"pages": "%s", "catalog": "%s", "fingerprint": "%s"}}'
-            % (future, future, future),
+            '{"schedule": {"pages": "%s", "harness_page": "%s", "catalog": "%s", "fingerprint": "%s", "app": "%s"}}'
+            % (future, future, future, future, future),
             encoding="utf-8",
         )
         with mock.patch.dict("os.environ", {"DEEPSEEK_API_KEY": "fake-key"}), mock.patch.object(

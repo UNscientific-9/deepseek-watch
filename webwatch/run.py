@@ -7,17 +7,17 @@
     python -m webwatch.run --force        忽略调度，强制全量巡检
 
 调度：
-    systemd 每 5 分钟唤醒一次；网页（Chat / Platform / Harness）与 DSH 软件更新
-    （GitHub release / master 提交 / npm / 桌面端清单）每 15 分钟一次，
-    模型目录（GET /models）每 5 分钟一次，模型指纹（价格页版本 + API system_fingerprint）
-    每 30 分钟一次，DeepSeek 余额每 10 分钟采样一次。时间记录在 state.json 的 schedule
-    字段，服务被手动启动时也不会重复抓取。
+    systemd 每 5 分钟唤醒一次；Chat / Platform 页面与 DSH 软件更新
+    （GitHub release / master 提交 / npm / 桌面端清单）每 5 分钟一次，Harness 页面与
+    手机 App 更新每 30 分钟一次，模型目录（GET /models）每 5 分钟一次，模型指纹
+    （价格页版本 + API system_fingerprint）每 30 分钟一次，DeepSeek 余额每 10 分钟
+    采样一次。时间记录在 state.json 的 schedule 字段，服务被手动启动时也不会重复抓取。
 
 环境变量：
     WEBWATCH_STATE_DIR / WEBWATCH_EVENTS_DIR   状态与事件目录
     DEEPSEEK_API_KEY                           可选；配置后才会探测模型指纹
-    WEBWATCH_AI                                默认 1；前端发版时用 LLM gateway 生成更新说明，设 0 关闭（不写模型/兜底文案，仍记录 quality/level_decision）
-    WEBWATCH_LLM_MODEL                     可选；默认 example-model-b
+    WEBWATCH_AI                                默认 1；前端发版时用 LLM 生成更新说明，设 0 关闭（不写模型/兜底文案，仍记录 quality/level_decision）
+    WEBWATCH_LLM_MODEL                     可选；默认 example-provider/example-model-b
     WEBWATCH_LLM_TIMEOUT                   可选；单次模型请求超时，默认 45 秒
     WEBWATCH_LLM_BUDGET                    可选；单条事件的判读总预算（含重试），默认 90 秒
     WEBWATCH_AI_ROUND_BUDGET                  可选；一轮巡检所有事件的 AI 总预算，默认 150 秒
@@ -37,6 +37,7 @@ from pathlib import Path
 from . import config
 from .ai import ai_enabled as ai_is_enabled, enrich_events
 from .audit import audit_recent_events
+from .app_updates import check_app_updates
 from .balance import (
     THRESHOLD_YUAN,
     alert_wanted,
@@ -72,7 +73,9 @@ def _configure_stdout() -> None:
             pass
 
 
-PAGE_INTERVAL_SECONDS = 15 * 60
+PAGE_INTERVAL_SECONDS = 5 * 60
+HARNESS_PAGE_INTERVAL_SECONDS = 30 * 60
+APP_INTERVAL_SECONDS = 30 * 60
 MODEL_CATALOG_INTERVAL_SECONDS = 5 * 60
 FINGERPRINT_INTERVAL_SECONDS = 30 * 60
 BALANCE_INTERVAL_SECONDS = 10 * 60
@@ -240,6 +243,9 @@ def run(
     api_key = os.getenv("DEEPSEEK_API_KEY", "").strip() if use_api and not dry_run else ""
 
     do_pages = force or _is_due(schedule.get("pages"), now, PAGE_INTERVAL_SECONDS)
+    do_harness = force or _is_due(
+        schedule.get("harness_page"), now, HARNESS_PAGE_INTERVAL_SECONDS
+    )
     do_catalog = force or _is_due(
         schedule.get("catalog"), now, MODEL_CATALOG_INTERVAL_SECONDS
     )
@@ -247,7 +253,15 @@ def run(
         schedule.get("fingerprint"), now, FINGERPRINT_INTERVAL_SECONDS
     )
     do_balance = force or _is_due(schedule.get("balance"), now, BALANCE_INTERVAL_SECONDS)
-    if not do_pages and not do_catalog and not do_fingerprint and not do_balance:
+    do_app = force or _is_due(schedule.get("app"), now, APP_INTERVAL_SECONDS)
+    if (
+        not do_pages
+        and not do_harness
+        and not do_catalog
+        and not do_fingerprint
+        and not do_balance
+        and not do_app
+    ):
         print("[webwatch] 未到检查时间，跳过本轮")
         return 0
 
@@ -275,8 +289,18 @@ def run(
         else:
             _explain_api_skip("DeepSeek 余额采样", dry_run=dry_run, use_api=use_api)
 
+    if do_app:
+        # 手机 App 更新变化慢，30 分钟看一次即可；失败只影响 app 来源健康度。
+        app_events, app_ok, app_error = check_app_updates(state, now)
+        events.extend(app_events)
+        if app_ok:
+            _source_ok(state, "app", now)
+        else:
+            _source_fail(state, "app", now, app_error or "手机 App 巡检失败")
+        schedule["app"] = now.isoformat()
+
     if do_pages:
-        # DSH 更新检查与页面巡检共用 15 分钟节奏；先跑它，避免页面大包抓取
+        # DSH 更新检查与 Chat / Platform 页面巡检共用 5 分钟节奏；先跑它，避免页面大包抓取
         # 用完本轮预算后外部源来不及检查。它和 harness 页面共用来源健康度。
         dsh_events, dsh_ok, dsh_error = check_dsh_updates(
             state,
@@ -290,12 +314,25 @@ def run(
             check_targets(
                 state,
                 now,
+                sources=("chat", "platform"),
                 defer_platform_ok=True,
-                defer_harness_ok=True,
                 state_dir=None if dry_run else state_dir,
             )
         )
         events.extend(check_platform_banner(state, now))
+        if do_harness:
+            # Harness 是宣传页，不跟高频节奏：30 分钟看一次页面本身；
+            # 它的软件更新（DSH）仍每 5 分钟检查。
+            events.extend(
+                check_targets(
+                    state,
+                    now,
+                    sources=("harness",),
+                    defer_harness_ok=True,
+                    state_dir=None if dry_run else state_dir,
+                )
+            )
+            schedule["harness_page"] = now.isoformat()
         if not dsh_ok:
             # 同一轮 Harness 页面也失败时，check_targets 已经把页面错误写进
             # last_error；这里追加 DSH 错误而不是覆盖，否则状态页只剩一半原因。
@@ -318,6 +355,19 @@ def run(
         else:
             _source_ok(state, "harness", now)
         schedule["pages"] = now.isoformat()
+
+    elif do_harness:
+        # 正常 5 分钟节拍下不会走到这里；保留给“只有 Harness 页面到期”的极端情况。
+        events.extend(
+            check_targets(
+                state,
+                now,
+                sources=("harness",),
+                defer_harness_ok=True,
+                state_dir=None if dry_run else state_dir,
+            )
+        )
+        schedule["harness_page"] = now.isoformat()
 
     if do_fingerprint:
         # 配置 API key 时，fingerprint 来源由价格页 + API 两个子检查组成，
@@ -350,7 +400,7 @@ def run(
 
     # 记录全局健康度：只看本轮是否还有来源成功，历史成功不能掩盖本轮全挂。
     # 只有余额采样或模型目录刷新到期、页面/指纹都没到期时，不拿旧来源判断全局失败。
-    health_checked = do_pages or do_fingerprint
+    health_checked = do_pages or do_harness or do_fingerprint or do_app
     sources = state.get("sources") if isinstance(state.get("sources"), dict) else {}
     round_stamp = iso(now)
     # 只统计本轮真正检查过的来源；余额轮、或指纹未到期的轮次，

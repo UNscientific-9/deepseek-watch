@@ -403,6 +403,81 @@ def fetch(
         )
 
 
+def head(
+    url: str,
+    *,
+    timeout: float = TIMEOUT,
+    allowed_hosts: tuple[str, ...] | None = None,
+) -> Response:
+    """只发 HEAD 请求，拿状态码和响应头（不读正文）。
+
+    用于官方 APK 这类大文件：``Last-Modified`` / ``ETag`` 就能判断更新时间和
+    是否换包，不需要下载几十 MB。安全校验与 ``fetch()`` 完全一致。
+    """
+    started = time.monotonic()
+    current = url
+    redirects = 0
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+
+    while True:
+        timeout = _bounded_timeout(current, timeout)
+        parts = validate_url(current, allowed_hosts=allowed_hosts)
+        host = (parts.hostname or "").lower()
+        ips = _resolve_public(host)
+        timeout = _bounded_timeout(current, timeout)
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": "*/*",
+            "Accept-Encoding": "identity",
+            "Cache-Control": "no-cache",
+            "Connection": "close",
+        }
+
+        last_error: Exception | None = None
+        response: http.client.HTTPResponse | None = None
+        for ip in ips:
+            attempt_timeout = _bounded_timeout(current, timeout)
+            conn = _PinnedHTTPSConnection(host, ip, attempt_timeout, context)
+            try:
+                conn.request("HEAD", path, headers=headers)
+                response = conn.getresponse()
+                break
+            except (OSError, http.client.HTTPException) as exc:
+                last_error = exc
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        if response is None:
+            raise FetchError(current, f"连接失败：{type(last_error).__name__}: {last_error}")
+
+        status = response.status
+        if status in (301, 302, 303, 307, 308):
+            location = response.getheader("Location") or ""
+            if not location:
+                raise FetchError(current, f"HTTP {status} 没有 Location")
+            if redirects >= MAX_REDIRECTS:
+                raise FetchError(current, f"重定向超过 {MAX_REDIRECTS} 跳")
+            redirects += 1
+            current = urllib.parse.urljoin(current, location)
+            continue
+        if status != 200:
+            raise HTTPStatusError(current, f"HTTP {status}", status=status)
+        return Response(
+            url=url,
+            final_url=current,
+            status=status,
+            body=b"",
+            headers={k.lower(): v for k, v in response.getheaders()},
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+            redirects=redirects,
+        )
+
+
 def fetch_json(
     url: str,
     *,

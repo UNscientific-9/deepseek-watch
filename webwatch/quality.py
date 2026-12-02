@@ -42,6 +42,45 @@ NO_VISIBLE_PHRASES = (
     "未发现可核对",
     "未捕获到用户可见变化",
     "本轮没有抓到可读的界面变化",
+    # 模糊/待核实措辞：已有信号时出现这些词，说明模型没把能确认的事实写出来。
+    "尚待核对",
+    "尚待核实",
+    "待核对",
+    "待核实",
+    "待确认",
+    "有待核实",
+    "有待确认",
+    "尚待确认",
+    "仍需核实",
+    "需要进一步核实",
+    "无法确认",
+    "无法核实",
+    "未核实",
+    "尚未核实",
+    "无法验证",
+    "无法判断",
+    "无法确定",
+    "无法定位",
+    "不能确认",
+    "难以确认",
+    "尚未确认",
+    "暂无法确认",
+    "未确认",
+    "不确定",
+    "不明确",
+    "尚不明确",
+    "不清楚",
+    "存疑",
+    "待定",
+    "有待观察",
+    "有待进一步观察",
+    "暂未发现",
+    "具体细节未知",
+    "具体以实际页面为准",
+    "具体可见效果",
+    "具体位置无法确认",
+    "具体效果无法确认",
+    "具体影响无法确认",
 )
 
 # 出现这些词说明变化可能影响核心使用路径；只扫描新增中文文案/i18n key，
@@ -85,8 +124,43 @@ def _analysis_text(analysis: dict) -> str:
         analysis.get("headline"),
         analysis.get("tldr"),
         *(analysis.get("visible_changes") or []),
+        *(analysis.get("impact") or []),
+        analysis.get("action"),
     ]
     return " ".join(str(part or "") for part in parts)
+
+
+def _has_concrete_public_copy(evidence: dict) -> bool:
+    """是否有可具体对照的可见证据。i18n 只有 key、没有 value 文案时不算。
+
+    这类 key-only 样本只能说明「有文案调整」，不能反过来证明
+    「具体位置无法确认」与证据矛盾；保持原来的 ok，避免把证据不足
+    误判成模型结论错误。CSS 规则/变量和代码片段是确定的变化事实，
+    即使没有用户文案，也足以证明「本次没有可见变化」这类结论是错的。
+    """
+    for key in (
+        "cjk_added",
+        "cjk_removed",
+        "api_added",
+        "api_removed",
+        "removed_i18n_refs",
+        "added_i18n_refs",
+        "css_vars_added",
+        "changed_code_snippets",
+        "removed_code_snippets",
+    ):
+        if evidence.get(key):
+            return True
+    css_changes = evidence.get("css_rule_changes") or {}
+    if css_changes.get("added") or css_changes.get("removed"):
+        return True
+    for value in ((evidence.get("i18n") or {}).get("added") or {}).values():
+        if isinstance(value, str) and value.strip():
+            return True
+    for value in ((evidence.get("i18n") or {}).get("removed") or {}).values():
+        if isinstance(value, str) and value.strip():
+            return True
+    return False
 
 
 def has_visible_signal(evidence: dict) -> bool:
@@ -256,7 +330,11 @@ def assess_event(event: dict) -> dict:
     complete = coverage_complete(evidence)
     if not analysis and signals:
         return {"status": "missing", "signals": signals, "coverage": cov}
-    if signals and any(phrase in _analysis_text(analysis) for phrase in NO_VISIBLE_PHRASES):
+    if (
+        signals
+        and _has_concrete_public_copy(evidence)
+        and any(phrase in _analysis_text(analysis) for phrase in NO_VISIBLE_PHRASES)
+    ):
         return {"status": "contradiction", "signals": True, "coverage": cov}
     if not signals:
         # 没有用户可见信号时，「内部调整」必须以证据完整为前提；否则待核实。

@@ -990,12 +990,17 @@ class ModelVersionTests(unittest.TestCase):
 
 class RunPersistenceTests(unittest.TestCase):
     def setUp(self) -> None:
-        """本类只测落盘顺序，DSH 外部源统一 mock，避免测试真实联网。"""
+        """本类只测落盘顺序，DSH / 手机 App 外部源统一 mock，避免测试真实联网。"""
         patcher = mock.patch.object(
             run_module, "check_dsh_updates", return_value=([], True, "")
         )
         patcher.start()
         self.addCleanup(patcher.stop)
+        app_patcher = mock.patch.object(
+            run_module, "check_app_updates", return_value=([], False, "app mocked")
+        )
+        app_patcher.start()
+        self.addCleanup(app_patcher.stop)
 
     @staticmethod
     def _event() -> dict:
@@ -1264,9 +1269,11 @@ class RunPersistenceTests(unittest.TestCase):
                     {
                         "schedule": {
                             "pages": "2099-01-01T00:00:00+08:00",
+                            "harness_page": "2099-01-01T00:00:00+08:00",
                             "fingerprint": "2099-01-01T00:00:00+08:00",
                             "balance": "2099-01-01T00:00:00+08:00",
                             "catalog": "2026-11-16T09:50:00+00:00",
+                            "app": "2099-01-01T00:00:00+08:00",
                         }
                     }
                 ),
@@ -1309,9 +1316,11 @@ class RunPersistenceTests(unittest.TestCase):
                     {
                         "schedule": {
                             "pages": "2099-01-01T00:00:00+08:00",
+                            "harness_page": "2099-01-01T00:00:00+08:00",
                             "fingerprint": "2099-01-01T00:00:00+08:00",
                             "balance": "2099-01-01T00:00:00+08:00",
                             "catalog": "2026-11-16T09:50:00+00:00",
+                            "app": "2099-01-01T00:00:00+08:00",
                         }
                     }
                 ),

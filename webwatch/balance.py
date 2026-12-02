@@ -5,7 +5,7 @@
 `balance-history.json`，并在当天余额下降超过 0.01 元时发一封邮件。
 
 只存余额数字和时间，不存 key；也不进入站点事件/来源枚举，避免破坏 watchsite
-的 `docs | chat | platform | harness | fingerprint` 契约。
+的 `docs | chat | platform | harness | app | fingerprint` 契约。
 """
 
 from __future__ import annotations

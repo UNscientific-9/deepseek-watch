@@ -119,7 +119,7 @@ def _ensure_sources(state: dict) -> dict:
     if not isinstance(sources, dict):
         sources = {}
         state["sources"] = sources
-    for source in ("chat", "platform", "harness", "fingerprint"):
+    for source in ("chat", "platform", "harness", "app", "fingerprint"):
         if not isinstance(sources.get(source), dict):
             sources[source] = {}
     return sources
@@ -614,6 +614,7 @@ def check_targets(
     defer_platform_ok: bool = False,
     defer_harness_ok: bool = False,
     state_dir: Path | None = None,
+    sources: tuple[str, ...] | None = None,
 ) -> list[dict]:
     targets = state.get("targets")
     if not isinstance(targets, dict):
@@ -621,6 +622,8 @@ def check_targets(
         state["targets"] = targets
     events: list[dict] = []
     for source, target in config.TARGETS.items():
+        if sources is not None and source not in sources:
+            continue
         previous = targets.get(source) if isinstance(targets.get(source), dict) else {}
         vault = None
         if state_dir is not None:

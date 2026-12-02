@@ -312,30 +312,78 @@ def _fetch_commits() -> list[dict]:
     return commits
 
 
-def _fetch_desktop_channels(errors: list[str] | None = None) -> dict[str, str]:
-    """拉 stable / nightly 清单。
+def _fetch_desktop_channels(
+    errors: list[str] | None = None,
+    *,
+    with_dates: bool = False,
+    include_mac: bool = False,
+) -> dict:
+    """拉 Windows（以及可选 Mac arm64）的 stable / nightly 更新清单。
 
-    不传 ``errors`` 时保持「任一通道失败就抛异常」（首次补录需要完整基线）；
+    不传 errors 时保持「任一通道失败就抛异常」（首次补录需要完整基线）；
     轮询传入列表时改为按通道隔离：一个通道坏了，另一个通道的版本仍能处理，
     同时把失败写进本轮错误列表。
+
+    with_dates=False 时保持旧返回值 {channel: version}，兼容已有调用方和测试；
+    生产巡检传 with_dates=True，返回 {channel: {"version": ..., "release_date": ...}}。
+    Windows 的键保持 stable / nightly，Mac 的键加 mac-arm64: 前缀。
     """
-    channels: dict[str, str] = {}
-    for channel in ("stable", "nightly"):
+    channels: dict = {}
+    targets = [
+        item for item in config.DSH_DESKTOP_FEEDS
+        if include_mac or item[0] == "win-x64"
+    ]
+    for platform, channel, filename in targets:
+        key = channel if platform == "win-x64" else f"{platform}:{channel}"
         try:
             response = fetch(
-                f"{config.DSH_DESKTOP_FEED_BASE}/{channel}.yml",
+                f"{config.DSH_DESKTOP_FEED_ROOT}/{platform}/{filename}",
                 accept=ACCEPT_ANY,
                 allowed_hosts=config.DSH_ALLOWED_HOSTS,
             )
             match = re.search(r"(?m)^version:\s*([^\s#]+)", response.text)
             if not match:
-                raise RuntimeError(f"DSH 桌面端 {channel} 更新清单没有 version 字段")
-            channels[channel] = match.group(1).strip()
+                raise RuntimeError(f"DSH 桌面端 {key} 更新清单没有 version 字段")
+            version = match.group(1).strip()
+            if with_dates:
+                date_match = re.search(
+                    r"(?m)^releaseDate:\s*['\"]?([^'\"\s#]+)", response.text
+                )
+                url_match = re.search(
+                    r"(https://download\.deepseek\.com/dsh-desk/bin/[^\s]+)",
+                    response.text,
+                )
+                size_match = re.search(r"(?m)^\s+size:\s*(\d+)", response.text)
+                sha_match = re.search(
+                    r"(?m)^\s+sha512:\s*(?:>-?\s*\n\s*)?([A-Za-z0-9+/=]+)",
+                    response.text,
+                )
+                channels[key] = {
+                    "version": version,
+                    "release_date": date_match.group(1).strip() if date_match else "",
+                    "url": url_match.group(1).strip() if url_match else "",
+                    "size": int(size_match.group(1)) if size_match else 0,
+                    "sha512": sha_match.group(1).strip() if sha_match else "",
+                }
+            else:
+                channels[key] = version
         except Exception as exc:  # noqa: BLE001 - 通道之间互不阻断
             if errors is None:
                 raise
-            errors.append(f"桌面端 {channel}：{type(exc).__name__}: {exc}")
+            errors.append(f"桌面端 {key}：{type(exc).__name__}: {exc}")
     return channels
+
+
+def _channel_version(value: object) -> str:
+    if isinstance(value, dict):
+        return str(value.get("version") or "").strip()
+    return str(value or "").strip()
+
+
+def _channel_date(value: object) -> str:
+    if isinstance(value, dict):
+        return str(value.get("release_date") or "").strip()
+    return ""
 
 
 def _dsh_state(state: dict) -> dict:
@@ -414,8 +462,36 @@ def _time_or_now(value: object, now: datetime) -> str:
     return iso(parsed)
 
 
-def _channels_for(version: str, desktop: dict[str, str]) -> list[str]:
-    return [channel for channel, value in desktop.items() if value == version]
+def _channels_for(version: str, desktop: dict) -> list[str]:
+    return [
+        channel for channel, value in desktop.items() if _channel_version(value) == version
+    ]
+
+
+def _desktop_dates(channels: list[str], desktop: dict) -> dict[str, str]:
+    dates: dict[str, str] = {}
+    for channel in channels:
+        value = _channel_date(desktop.get(channel))
+        if value:
+            dates[channel] = value
+    return dates
+
+
+def _desktop_files(channels: list[str], desktop: dict) -> dict[str, dict]:
+    """取各通道的安装包下载地址 / 大小 / SHA512，供详情页展示。"""
+    files: dict[str, dict] = {}
+    for channel in channels:
+        value = desktop.get(channel)
+        if not isinstance(value, dict):
+            continue
+        info = {
+            "url": str(value.get("url") or "").strip(),
+            "size": int(value.get("size") or 0),
+            "sha512": str(value.get("sha512") or "").strip(),
+        }
+        if info["url"] or info["size"] or info["sha512"]:
+            files[channel] = info
+    return files
 
 
 def _release_note_doc(release: dict | None) -> dict:
@@ -453,6 +529,8 @@ def _release_event(
     release: dict | None,
     npm_time: str,
     desktop_channels: list[str],
+    desktop_dates: dict[str, str] | None = None,
+    desktop_files: dict[str, dict] | None = None,
     signals: list[str],
     level: int,
     backfill: bool,
@@ -468,9 +546,18 @@ def _release_event(
         summary = f"官方更新日志共 {len(notes)} 条。"
     else:
         summary = ""
-    changed_at = _time_or_now(
-        (release or {}).get("published_at") or npm_time, now
-    )
+    primary_time = (release or {}).get("published_at") or npm_time
+    if primary_time:
+        changed_at = _time_or_now(primary_time, now)
+    else:
+        # 只有桌面端清单先出现时，用清单自带的 releaseDate，不能把「本轮发现时间」
+        # 当成客户端发布时间。
+        parsed_desktop = [
+            parsed
+            for parsed in (parse_iso(value) for value in (desktop_dates or {}).values())
+            if parsed is not None
+        ]
+        changed_at = iso(min(parsed_desktop)) if parsed_desktop else iso(now)
     if changed_at_floor is not None:
         parsed_changed = parse_iso(changed_at)
         # 服务端按 id upsert 时要求新 changed_ts >= 旧值；补发 release note 的
@@ -515,6 +602,8 @@ def _release_event(
             "published_at": changed_at,
             "npm_published_at": _time_or_now(npm_time, now) if npm_time else "",
             "desktop_channels": desktop_channels,
+            "desktop_release_dates": dict(desktop_dates or {}),
+            "desktop_files": dict(desktop_files or {}),
             "notes": notes[:MAX_NOTES],
             "release_note": {"blocks": blocks[:MAX_NOTE_BLOCKS]},
             "signals": signals,
@@ -615,15 +704,16 @@ def _backfill(state: dict, now: datetime) -> tuple[list[dict], bool, str]:
         commits = []
         commits_ok = False
         errors.append(f"GitHub commits：{type(exc).__name__}: {exc}")
-    desktop = _fetch_desktop_channels()
+    desktop = _fetch_desktop_channels(with_dates=True, include_mac=True)
     release_map = {item["version"]: item for item in releases}
     npm_versions = set(versions)
     all_versions = list(versions)
     for item in releases:
         if item["version"] not in npm_versions and item["version"] not in all_versions:
             all_versions.append(item["version"])
-    for version in desktop.values():
-        if version not in all_versions:
+    for value in desktop.values():
+        version = _channel_version(value)
+        if version and version not in all_versions:
             all_versions.append(version)
     events: list[dict] = []
     reported: list[str] = []
@@ -646,6 +736,8 @@ def _backfill(state: dict, now: datetime) -> tuple[list[dict], bool, str]:
                 release=release,
                 npm_time=times.get(version, ""),
                 desktop_channels=channels,
+                desktop_dates=_desktop_dates(channels, desktop),
+                desktop_files=_desktop_files(channels, desktop),
                 signals=signals,
                 level=1,
                 backfill=True,
@@ -680,7 +772,11 @@ def _backfill(state: dict, now: datetime) -> tuple[list[dict], bool, str]:
                 [item["version"] for item in releases], MAX_RELEASES_SEEN
             ),
             "desktop_seen": _cap_unique(
-                [f"{channel}:{version}" for channel, version in desktop.items()],
+                [
+                    f"{channel}:{_channel_version(value)}"
+                    for channel, value in desktop.items()
+                    if _channel_version(value)
+                ],
                 MAX_DESKTOP_SEEN,
             ),
             "commits_seen": _cap_unique(
@@ -755,7 +851,7 @@ def _poll(
         errors.append(f"GitHub commits：{type(exc).__name__}: {exc}")
     desktop_errors: list[str] = []
     try:
-        desktop = _fetch_desktop_channels(errors=desktop_errors)
+        desktop = _fetch_desktop_channels(errors=desktop_errors, with_dates=True, include_mac=True)
         errors.extend(desktop_errors)
     except Exception as exc:  # noqa: BLE001
         desktop = {}
@@ -770,8 +866,9 @@ def _poll(
     desktop_seen = set(existing_desktop)
     new_desktop_versions = [
         version
-        for channel, version in desktop.items()
-        if f"{channel}:{version}" not in desktop_seen
+        for channel, value in desktop.items()
+        for version in [_channel_version(value)]
+        if version and f"{channel}:{version}" not in desktop_seen
     ]
     existing_reported = _string_list(section.get("reported_versions"))
     reported = set(existing_reported)
@@ -858,6 +955,8 @@ def _poll(
                 release=release,
                 npm_time=npm_time,
                 desktop_channels=channels,
+                desktop_dates=_desktop_dates(channels, desktop),
+                desktop_files=_desktop_files(channels, desktop),
                 signals=signals,
                 # 新版本发版事件按用户 2026-11-22 口径统一为「重要」；
                 # 历史补录仍由 _backfill() 固定 level=1，不能在这里放宽。
@@ -908,6 +1007,8 @@ def _poll(
                 release=release,
                 npm_time=str(stored.get("npm_time") or times.get(version, "")),
                 desktop_channels=channels,
+                desktop_dates=_desktop_dates(channels, desktop),
+                desktop_files=_desktop_files(channels, desktop),
                 signals=signals,
                 # 首次补录时等待说明的历史版本保持 1 级；轮询新版本仍是 3 级。
                 level=1 if backfill else 3,
@@ -951,6 +1052,8 @@ def _poll(
                 release=release,
                 npm_time=times.get(version, ""),
                 desktop_channels=channels,
+                desktop_dates=_desktop_dates(channels, desktop),
+                desktop_files=_desktop_files(channels, desktop),
                 signals=signals,
                 # 这是历史版本补录的“补全说明”路径：必须和首次补录一样保持 1 级，
                 # 不能因为补上了 release note 就重新升成 3 级（2026-11-25 实测根因）。
@@ -976,7 +1079,11 @@ def _poll(
             ),
             "desktop_seen": _cap_unique(
                 existing_desktop
-                + [f"{channel}:{version}" for channel, version in desktop.items()],
+                + [
+                    f"{channel}:{_channel_version(value)}"
+                    for channel, value in desktop.items()
+                    if _channel_version(value)
+                ],
                 MAX_DESKTOP_SEEN,
             ),
             "commits_seen": _cap_unique(

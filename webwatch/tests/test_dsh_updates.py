@@ -1078,6 +1078,64 @@ class DshFetchHelperTests(unittest.TestCase):
             )
 
 
+class DesktopFeedTests(unittest.TestCase):
+    def test_desktop_release_date_is_parsed(self) -> None:
+        def fake_fetch(url: str, **_kwargs) -> Response:
+            body = (
+                "version: 1.2.3\n"
+                "releaseDate: '2026-11-18T10:15:27.912Z'\n"
+                "files:\n  - url: x\n"
+            )
+            return Response(
+                url=url,
+                final_url=url,
+                status=200,
+                body=body.encode("utf-8"),
+                headers={"content-type": "text/yaml"},
+            )
+
+        with mock.patch.object(dsh_updates, "fetch", side_effect=fake_fetch):
+            channels = dsh_updates._fetch_desktop_channels(with_dates=True)
+        self.assertEqual(channels["stable"]["version"], "1.2.3")
+        self.assertEqual(
+            channels["stable"]["release_date"], "2026-11-18T10:15:27.912Z"
+        )
+
+    def test_desktop_only_version_uses_feed_release_date(self) -> None:
+        state: dict = {}
+        with mock.patch.object(
+            dsh_updates,
+            "_fetch_npm_metadata",
+            return_value=(["1.0.0"], {"1.0.0": "2026-10-01T00:00:00Z"}),
+        ), mock.patch.object(
+            dsh_updates,
+            "_fetch_releases_all",
+            return_value=[_release("1.0.0", ["首个版本"], "2026-10-01T00:00:00Z")],
+        ), mock.patch.object(
+            dsh_updates, "_fetch_commits", return_value=[]
+        ), mock.patch.object(
+            dsh_updates,
+            "_fetch_desktop_channels",
+            return_value={
+                "stable": {
+                    "version": "9.9.9",
+                    "release_date": "2026-11-18T10:15:27Z",
+                }
+            },
+        ):
+            events, ok, error = dsh_updates.check_dsh_updates(state, NOW)
+        self.assertTrue(ok)
+        self.assertEqual(error, "")
+        desktop_event = next(
+            event for event in events if event["id"] == "dsh:release:9.9.9"
+        )
+        self.assertEqual(desktop_event["changed_at"], "2026-11-18T10:15:27Z")
+        self.assertEqual(
+            desktop_event["payload"]["desktop_release_dates"],
+            {"stable": "2026-11-18T10:15:27Z"},
+        )
+
+
 class DshRunHelperTests(unittest.TestCase):
     def test_changed_at_map_reads_only_dsh_release_events(self) -> None:
         from webwatch.run import _dsh_changed_at_map
