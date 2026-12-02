@@ -2767,17 +2767,6 @@ details.detail-section[open] > summary.section-head {
   font-size: 10px;
 }
 
-/* 页脚角落的版本号：不抢眼，用来核对线上是不是最新一版 */
-.footer-meta .footer-version {
-  margin-top: 4px;
-  /* 38% 混色只有约 3.2:1；提到 60% 满足 AA 小字对比度。 */
-  color: color-mix(in srgb, var(--footer-ink) 60%, transparent);
-  font-size: 9.5px;
-  letter-spacing: 0.1em;
-  /* 版本号和 commit 保持原样小写，不被 .mono 的 uppercase 影响 */
-  text-transform: none;
-}
-
 .footer-meta a {
   color: var(--footer-ink);
   text-decoration: underline;
@@ -3512,7 +3501,7 @@ h2.eyebrow {
   overflow-wrap: anywhere;
 }
 
-/* 结构化两版解读：省流块（蓝色左竖线）+ 详细分析折叠（主题分组，段落前黑色圆点）。 */
+/* 结构化两版解读：省流块（小圆点）+ 详细分析折叠（主题分组，段落前黑色圆点）。 */
 .detail-brief {
   margin-top: 18px;
   padding: 16px 20px;
@@ -3543,7 +3532,7 @@ h2.eyebrow {
 }
 
 .detail-brief ul.tldr-list li::marker {
-  color: var(--blue);
+  color: var(--ink);
 }
 
 .detail-brief .brief-caveat {
@@ -3598,14 +3587,15 @@ h2.eyebrow {
 }
 
 .detail-legacy-note {
-  margin: 14px 0 0;
+  margin: 18px 0 0;
   color: var(--muted);
   font-size: 11.5px;
-  line-height: 1.6;
+  line-height: 1.75;
 }
 
 .detail-full > summary.section-head {
   cursor: pointer;
+  margin-bottom: 22px;
 }
 
 .detail-full .detail-lead {
@@ -4034,8 +4024,7 @@ h2.eyebrow {
 
 .footer-brand p,
 .footer-meta p,
-.footer-meta .mono,
-.footer-meta .footer-version {
+.footer-meta .mono {
   font-size: 11px;
 }
 
@@ -4084,16 +4073,20 @@ h2.eyebrow {
 /* 「省流」不再用独立色卡：改成与全站一致的横线 + 正文式排版。 */
 .detail-brief {
   margin-top: 28px;
-  padding: 0 0 24px;
+  padding: 0 0 32px;
   border-top: 2px solid var(--ink);
   border-bottom: 1px solid var(--line);
   border-left: 0;
   background: transparent;
 }
 
+.detail-brief + .detail-full {
+  margin-top: clamp(44px, 5vw, 60px);
+}
+
 .detail-brief .section-head {
-  margin-bottom: 12px;
-  padding-bottom: 10px;
+  margin-bottom: 16px;
+  padding-bottom: 12px;
   border-bottom: 1px solid var(--line);
 }
 
@@ -4101,13 +4094,18 @@ h2.eyebrow {
   color: var(--muted);
 }
 
+.detail-brief ul.tldr-list {
+  margin-top: 12px;
+}
+
 .detail-brief ul.tldr-list li {
+  margin: 10px 0;
   font-size: 15px;
   line-height: 1.75;
 }
 
 .detail-brief ul.tldr-list li::marker {
-  color: var(--orange);
+  color: var(--ink);
 }
 
 /* 未捕获到变化的记录：默认收进次级折叠区，不再与正常信号混排。 */
@@ -4274,8 +4272,839 @@ h2.eyebrow {
 
   .footer-brand p,
   .footer-meta p,
-  .footer-meta .mono,
-  .footer-meta .footer-version {
+  .footer-meta .mono {
     font-size: 11px;
+  }
+}
+
+/* ---------- 2026-11-29 首页改版：信号简报 ----------
+   目标：首屏直接进入信号流；列表按日期分组、放大正文与元信息；
+   去掉序号/竖线/圆点等重复装饰，级别统一用左侧色条 + 一枚徽章表达。 */
+
+.hero {
+  padding-top: 26px;
+}
+
+/* 内页主标题统一到 40–72px 区间：原来的 102px 比列表标题大 5 倍，层级失衡。 */
+.page-head h1 {
+  font-size: clamp(2.4rem, 4.4vw, 4.2rem);
+  line-height: 1.12;
+  text-wrap: balance;
+}
+
+.hero-top {
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--ink);
+}
+
+.hero-grid {
+  grid-template-columns: minmax(0, 1.5fr) minmax(300px, 0.8fr);
+  gap: clamp(32px, 5vw, 88px);
+  align-items: end;
+  padding: 24px 0 22px;
+  border-bottom: 0;
+}
+
+.hero h1 {
+  max-width: 640px;
+  margin: 0 0 14px;
+  font-size: clamp(2.3rem, 3.7vw, 3rem);
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+
+/* 手机上在语义边界断行，避免「变成」被拆到两行；桌面保持一行。 */
+.hero-break {
+  display: none;
+}
+
+.hero-lead {
+  max-width: 620px;
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.8;
+}
+
+.hero-aside {
+  display: block;
+  padding-left: 0;
+  border-left: 0;
+}
+
+.hero-facts {
+  display: flex;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--line);
+}
+
+.hero-facts > div {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 0 9px;
+  border-bottom: 1px solid var(--line);
+}
+
+.hero-facts > div + div {
+  margin-left: 24px;
+}
+
+.hero-facts dt {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+}
+
+.hero-facts dd {
+  margin: 2px 0 0;
+  font-family: var(--font-sans);
+  font-size: 30px;
+  font-weight: 500;
+  letter-spacing: -0.04em;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+
+.hero-facts dd span {
+  margin-left: 5px;
+  color: var(--muted);
+  font-family: var(--font-body);
+  font-size: 11.5px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+.hero-note {
+  margin: 12px 0 0;
+  font-size: 10.5px;
+  line-height: 1.7;
+}
+
+.status-strip {
+  gap: 5px 20px;
+  padding: 10px 0 11px;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.live-mark,
+.status-chip {
+  font-size: 11px;
+}
+
+.home-grid {
+  grid-template-columns: 196px minmax(0, 1fr);
+  gap: clamp(28px, 4vw, 64px);
+  padding-top: 24px;
+  padding-bottom: 80px;
+}
+
+.ledger {
+  border-top: 2px solid var(--ink);
+}
+
+.ledger-block {
+  padding: 14px 0 16px;
+}
+
+.ledger-block > .eyebrow {
+  margin-bottom: 8px;
+}
+
+.source-nav a,
+.level-nav a {
+  min-height: 28px;
+  padding: 3px 0;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.source-nav a b {
+  font-size: 10px;
+}
+
+.level-nav a b {
+  font-size: 10.5px;
+}
+
+.search-form input {
+  font-size: 13px;
+}
+
+.feed-head {
+  padding: 4px 0 16px;
+}
+
+.feed-head h2 {
+  margin-top: 4px;
+  font-size: clamp(1.5rem, 2.4vw, 1.75rem);
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+}
+
+.feed-summary {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.day-group + .day-group {
+  margin-top: 4px;
+}
+
+.day-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 0;
+  padding: 20px 0 9px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: 0.05em;
+  line-height: 1.5;
+}
+
+.day-head::after {
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+  content: "";
+}
+
+.day-head .day-count {
+  color: var(--line-strong);
+}
+
+.signal {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 30px;
+  gap: 18px;
+  padding: 16px 4px 16px 18px;
+  border-bottom: 1px solid var(--line);
+  transition: background 160ms ease;
+}
+
+.signal::before {
+  position: absolute;
+  top: 16px;
+  bottom: 16px;
+  left: 0;
+  width: 3px;
+  background: var(--line-strong);
+  content: "";
+}
+
+.signal.l3::before {
+  background: var(--orange);
+}
+
+.signal.l2::before {
+  background: var(--blue);
+}
+
+.signal.l1::before {
+  background: var(--teal);
+}
+
+.signal.l0::before {
+  background: var(--line-strong);
+}
+
+.signal:hover {
+  background: var(--paper-raised);
+}
+
+.signal-meta {
+  gap: 7px;
+  font-size: 12px;
+  letter-spacing: 0.02em;
+}
+
+.meta-dot {
+  width: 2px;
+  height: 2px;
+  border-radius: 50%;
+  background: var(--line-strong);
+}
+
+.signal h3 {
+  margin: 6px 0 3px;
+  font-size: 18.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.45;
+}
+
+.signal-summary {
+  color: var(--ink-soft);
+  font-size: 14.5px;
+  line-height: 1.72;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.signal-arrow {
+  align-self: center;
+  border: 0;
+  background: transparent;
+  color: var(--line-strong);
+}
+
+.signal:hover .signal-arrow {
+  background: transparent;
+  color: var(--blue);
+}
+
+/* 首页改版后，内部记录折叠区沿用同一套列表间距 */
+.internal-events-list .signal {
+  padding-left: 18px;
+}
+
+@media (max-width: 1080px) {
+  .hero-grid {
+    grid-template-columns: minmax(0, 1.4fr) minmax(280px, 0.8fr);
+    gap: 40px;
+  }
+
+  .home-grid {
+    grid-template-columns: 176px minmax(0, 1fr);
+    gap: 32px;
+  }
+}
+
+@media (max-width: 821px) {
+  .hero-grid {
+    grid-template-columns: 1fr;
+    gap: 20px;
+    padding: 20px 0 18px;
+  }
+
+  .hero-facts {
+    max-width: 480px;
+  }
+
+  .hero-note {
+    display: block;
+  }
+
+  .home-grid {
+    grid-template-columns: 1fr;
+    gap: 18px;
+    padding-top: 18px;
+  }
+
+  .ledger {
+    position: static;
+    display: block;
+    border-top: 1px solid var(--line);
+  }
+
+  .ledger-block {
+    padding: 10px 0;
+  }
+
+  .ledger-block:nth-child(3) {
+    grid-column: auto;
+  }
+
+  .source-nav,
+  .level-nav {
+    flex-flow: row wrap;
+    gap: 2px 16px;
+  }
+
+  .source-nav a,
+  .level-nav a {
+    min-height: 24px;
+  }
+}
+
+@media (max-width: 560px) {
+  .topbar-inner {
+    height: 56px;
+    gap: 10px;
+  }
+
+  .brand {
+    gap: 6px;
+  }
+
+  .brand-name {
+    font-size: 12px;
+  }
+
+  .main-nav {
+    gap: 12px;
+  }
+
+  .nav-link {
+    font-size: 10.5px;
+    white-space: nowrap;
+  }
+
+  .top-actions {
+    gap: 5px;
+  }
+
+  .hero {
+    padding-top: 16px;
+  }
+
+  .page-head h1 {
+    font-size: clamp(2rem, 8.4vw, 2.5rem);
+  }
+
+  .hero-top {
+    padding-bottom: 10px;
+  }
+
+  .hero-stamp {
+    font-size: 10px;
+  }
+
+  .hero-grid {
+    gap: 16px;
+    padding: 16px 0 14px;
+  }
+
+  .hero h1 {
+    margin-bottom: 10px;
+    font-size: clamp(1.9rem, 8.4vw, 2.1rem);
+  }
+
+  .hero-break {
+    display: block;
+  }
+
+  .hero-lead {
+    font-size: 13.5px;
+    line-height: 1.72;
+  }
+
+  .hero-facts > div {
+    padding: 8px 0 7px;
+  }
+
+  .hero-facts > div + div {
+    margin-left: 14px;
+  }
+
+  .hero-facts dt {
+    font-size: 10px;
+  }
+
+  .hero-facts dd {
+    font-size: 22px;
+  }
+
+  .hero-facts dd span {
+    font-size: 10.5px;
+  }
+
+  .hero-note {
+    display: none;
+  }
+
+  .status-strip {
+    gap: 3px 10px;
+    padding: 8px 0;
+  }
+
+  .live-mark,
+  .status-chip {
+    font-size: 10px;
+  }
+
+  .home-grid {
+    padding-top: 14px;
+    padding-bottom: 64px;
+  }
+
+  .ledger {
+    min-width: 0;
+    border-top: 0;
+  }
+
+  .ledger-block {
+    min-width: 0;
+    padding: 8px 0;
+  }
+
+  .ledger-block:nth-child(3) {
+    border-bottom: 0;
+    padding-bottom: 10px;
+  }
+
+  .source-nav,
+  .level-nav {
+    flex-flow: row nowrap;
+    gap: 14px;
+    max-width: 100%;
+    overflow-x: auto;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+  }
+
+  .source-nav::-webkit-scrollbar,
+  .level-nav::-webkit-scrollbar {
+    display: none;
+  }
+
+  .source-nav a,
+  .level-nav a {
+    flex: 0 0 auto;
+    min-height: 22px;
+    padding: 1px 0;
+    white-space: nowrap;
+  }
+
+  .level-nav a b {
+    display: none;
+  }
+
+  .feed-head {
+    padding: 0 0 12px;
+  }
+
+  .feed-head h2 {
+    font-size: 21px;
+  }
+
+  .feed-summary {
+    display: none;
+  }
+
+  .day-head {
+    padding: 14px 0 7px;
+    font-size: 10.5px;
+  }
+
+  .signal {
+    gap: 10px;
+    padding: 13px 0 13px 12px;
+  }
+
+  .signal::before {
+    top: 13px;
+    bottom: 13px;
+  }
+
+  .signal-meta {
+    gap: 5px;
+    font-size: 11px;
+  }
+
+  .signal h3 {
+    font-size: 16px;
+    line-height: 1.42;
+  }
+
+  .signal-summary {
+    font-size: 14px;
+    line-height: 1.65;
+  }
+
+  .signal-arrow {
+    display: none;
+  }
+}
+
+
+
+/* ============================================================
+   2026-11-30 详情页定稿（task-3，B 方案）
+   详情页：新版紧凑页头/标题层级 + 旧版正文与详细分析呈现 + 新版省流卡片。
+   其余页面保持优化前版本，本段只作用于 .detail-final。
+   ============================================================ */
+
+/* 「省流」新版卡片 */
+.detail-final .detail-brief {
+  margin-top: 18px;
+  padding: 16px 20px 18px;
+  border: 0;
+  border-left: 3px solid var(--blue);
+  background: var(--paper-raised);
+}
+
+.detail-final .detail-brief + .detail-full {
+  margin-top: 28px;
+}
+
+.detail-final .detail-brief .section-head {
+  margin: 0 0 4px;
+  padding: 0;
+  border: 0;
+}
+
+.detail-final .detail-brief .eyebrow {
+  color: var(--blue);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.detail-final .detail-brief ul.tldr-list {
+  margin: 4px 0 0;
+  padding-left: 20px;
+}
+
+.detail-final .detail-brief ul.tldr-list li {
+  margin: 7px 0;
+  font-size: 17px;
+  font-weight: 500;
+  line-height: 1.8;
+}
+
+.detail-final .detail-brief ul.tldr-list li::marker {
+  color: var(--blue);
+}
+
+/* 紧凑页头与骨架 */
+.detail-final {
+  max-width: 1140px;
+}
+
+.detail-final .breadcrumb {
+  gap: 7px;
+  margin-bottom: 12px;
+}
+
+.detail-final .detail-head {
+  padding: 10px 0 16px;
+  border-top: 1px solid var(--line-strong);
+}
+
+.detail-final .detail-kicker {
+  margin-bottom: 10px;
+}
+
+.detail-final .detail-title-row {
+  grid-template-columns: minmax(0, 1fr) 108px;
+  gap: clamp(16px, 2.6vw, 32px);
+}
+
+.detail-final .detail-title-row h1 {
+  max-width: 860px;
+  margin: 0 0 10px;
+  font-size: clamp(1.75rem, 2.6vw, 2.3rem);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.24;
+}
+
+.detail-final .detail-level-block {
+  gap: 3px;
+  padding-left: 12px;
+}
+
+.detail-final .detail-level-num {
+  font-size: clamp(2rem, 2.6vw, 2.5rem);
+  letter-spacing: -0.05em;
+  line-height: 1;
+}
+
+.detail-final .detail-level-note {
+  font-size: 9.5px;
+}
+
+.detail-final .detail-body-grid {
+  grid-template-columns: minmax(0, 1fr) 236px;
+  gap: clamp(24px, 3.6vw, 48px);
+  padding-top: 16px;
+}
+
+.detail-final .detail-section {
+  margin-top: 22px;
+}
+
+/* 区块标题：中文在前、加粗 */
+.detail-final .section-head {
+  gap: 4px 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line-strong);
+}
+
+.detail-final .section-head h2,
+.detail-final h2.eyebrow {
+  margin: 0;
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: clamp(1.04rem, 1.35vw, 1.22rem);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: 1.4;
+  text-transform: none;
+}
+
+.detail-final .section-head > .mono {
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+}
+
+/* 正文与详细分析：回到旧版字号、行高、圆点和段距 */
+.detail-final .detail-copy,
+.detail-final .detail-section > p {
+  margin-top: 18px;
+  font-size: 15px;
+  line-height: 1.9;
+}
+
+.detail-final .detail-group {
+  margin-top: 24px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+
+.detail-final .detail-group h3 {
+  margin: 0 0 10px;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.detail-final .detail-group p {
+  position: relative;
+  margin: 0 0 12px;
+  padding-left: 16px;
+  font-size: 14.5px;
+  line-height: 1.9;
+}
+
+.detail-final .detail-group p::before {
+  content: "";
+  position: absolute;
+  top: 0.82em;
+  left: 1px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--ink);
+  opacity: 0.78;
+}
+
+.detail-final .detail-legacy-note {
+  margin-top: 18px;
+  font-size: 11.5px;
+  line-height: 1.75;
+}
+
+.detail-final .detail-full > summary.section-head {
+  margin-bottom: 22px;
+}
+
+.detail-final .detail-release-note .release-note {
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.detail-final .detail-release-note .release-note-heading {
+  margin: 14px 0 0;
+  font-size: 15px;
+}
+
+.detail-final .detail-release-note .release-note-list li,
+.detail-final .detail-release-note .release-note-paragraph {
+  margin: 8px 0;
+  font-size: 14.5px;
+  line-height: 1.8;
+}
+
+.detail-final .detail-notes .note-block {
+  padding: 19px 24px 21px 0;
+}
+
+.detail-final .note-block + .note-block {
+  padding-left: 24px;
+}
+
+.detail-final .aside-box {
+  padding: 17px 0 20px;
+  border-top: 1px solid var(--line-strong);
+}
+
+.detail-final .aside-box + .aside-box {
+  margin-top: 25px;
+}
+
+.detail-final .prev-next {
+  gap: 20px;
+  margin-top: clamp(42px, 6vw, 72px);
+  padding-top: 20px;
+  border-top: 1px solid var(--line-strong);
+}
+
+@media (max-width: 821px) {
+  .detail-final .detail-body-grid {
+    grid-template-columns: 1fr;
+    gap: 35px;
+    padding-top: 18px;
+  }
+
+  .detail-final .detail-aside {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 24px;
+  }
+}
+
+@media (max-width: 560px) {
+  .detail-final .detail-brief {
+    margin-top: 14px;
+    padding: 14px 16px 16px;
+  }
+
+  .detail-final .detail-brief ul.tldr-list li {
+    font-size: 16px;
+  }
+
+  .detail-final .detail-head {
+    padding: 10px 0 16px;
+  }
+
+  .detail-final .detail-title-row {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+
+  .detail-final .detail-title-row h1 {
+    margin-bottom: 8px;
+    font-size: clamp(1.55rem, 7vw, 1.95rem);
+  }
+
+  .detail-final .detail-level-block {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    padding-left: 0;
+  }
+
+  .detail-final .detail-level-num {
+    font-size: 1.7rem;
+  }
+
+  .detail-final .detail-aside {
+    grid-template-columns: 1fr;
+    gap: 24px;
+  }
+
+  .detail-final .detail-notes {
+    grid-template-columns: 1fr;
+  }
+
+  .detail-final .note-block + .note-block {
+    padding-left: 0;
+    border-top: 1px solid var(--line);
+    border-left: 0;
   }
 }

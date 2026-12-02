@@ -1,0 +1,9 @@
+{
+  "name": "robots",
+  "path": "/robots.txt",
+  "method": "GET",
+  "status": 200,
+  "contentType": "text/plain; charset=utf-8",
+  "body": "User-agent: *\nAllow: /\nDisallow: /internal/\n\nSitemap: https://deepseek-watch.pages.dev/sitemap.xml\n",
+  "bodySha256": "01fbb028b130fd76ecca017532563e268a18e238943836ed146fe45014880cf7"
+}

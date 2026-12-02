@@ -1,0 +1,9 @@
+{
+  "name": "feed-platform",
+  "path": "/feed/platform.xml",
+  "method": "GET",
+  "status": 200,
+  "contentType": "application/rss+xml; charset=utf-8",
+  "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\">\n  <channel>\n    <title>DeepSeek 观测站 · Platform 控制台</title>\n    <link>https://deepseek-watch.pages.dev/source/platform</link>\n    <atom:link href=\"https://deepseek-watch.pages.dev/feed/platform.xml\" rel=\"self\" type=\"application/rss+xml\" />\n    <description>DeepSeek 观测站：Platform 控制台的公开变化记录。</description>\n    <language>zh-cn</language>\n    <lastBuildDate>Thu, 19 Nov 2026 02:00:00 GMT</lastBuildDate>\n    <ttl>60</ttl>\n    <docs>https://www.rssboard.org/rss-specification</docs>\n    <generator>DeepSeek Signal</generator>\n    <item>\n      <title>[轻微] Platform 控制台公告文案更新</title>\n      <link>https://deepseek-watch.pages.dev/e/golden-platform-banner</link>\n      <guid isPermaLink=\"false\">golden:platform:banner</guid>\n      <pubDate>Thu, 19 Nov 2026 02:00:00 GMT</pubDate>\n      <category>Platform 控制台</category>\n      <description>控制台顶部公告的措辞有调整。\n\n影响：不影响接口调用。\n\n建议：无需操作。</description>\n    </item>\n  </channel>\n</rss>\n",
+  "bodySha256": "07a3f5072a515d5c33face2362f2f1088cc534ff691bbfb09f53818017304e71"
+}

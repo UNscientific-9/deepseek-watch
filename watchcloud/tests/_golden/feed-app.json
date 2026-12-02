@@ -1,0 +1,9 @@
+{
+  "name": "feed-app",
+  "path": "/feed/app.xml",
+  "method": "GET",
+  "status": 200,
+  "contentType": "application/rss+xml; charset=utf-8",
+  "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\">\n  <channel>\n    <title>DeepSeek 观测站 · 手机 App</title>\n    <link>https://deepseek-watch.pages.dev/source/app</link>\n    <atom:link href=\"https://deepseek-watch.pages.dev/feed/app.xml\" rel=\"self\" type=\"application/rss+xml\" />\n    <description>DeepSeek 观测站：手机 App的公开变化记录。</description>\n    <language>zh-cn</language>\n    <lastBuildDate>Tue, 17 Nov 2026 04:00:00 GMT</lastBuildDate>\n    <ttl>60</ttl>\n    <docs>https://www.rssboard.org/rss-specification</docs>\n    <generator>DeepSeek Signal</generator>\n    <item>\n      <title>[轻微] DeepSeek App Android v2.1.0 发布</title>\n      <link>https://deepseek-watch.pages.dev/e/golden-app-android</link>\n      <guid isPermaLink=\"false\">golden:app:android</guid>\n      <pubDate>Tue, 17 Nov 2026 04:00:00 GMT</pubDate>\n      <category>手机 App</category>\n      <description>安卓端发布 2.1.0 版本。\n\n影响：建议在应用商店更新。\n\n建议：打开应用宝更新。</description>\n    </item>\n  </channel>\n</rss>\n",
+  "bodySha256": "3ab3c0e9001bfef1d0f9609781993a464a31f13409b1dc5c608040ab2b38cfb5"
+}

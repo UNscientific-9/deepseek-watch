@@ -8,25 +8,31 @@ export const SOURCES = {
     label: "官方文档",
     short: "DOCS",
     description: "api-docs.deepseek.com 与 www.deepseek.com 的正文、导航和前端资源。",
-    cadence: "每 15 分钟",
+    cadence: "每 5 分钟",
   },
   chat: {
     label: "Chat 网页",
     short: "CHAT",
     description: "chat.deepseek.com 的公开页面快照，由自建网页监控抓取。",
-    cadence: "每 15 分钟",
+    cadence: "每 5 分钟",
   },
   platform: {
     label: "Platform 控制台",
     short: "PLATFORM",
     description: "platform.deepseek.com 的公开页面、公告和构建指纹。",
-    cadence: "每 15 分钟",
+    cadence: "每 5 分钟",
   },
   harness: {
     label: "Harness",
     short: "HARNESS",
     description: "DeepSeek Harness 公开页面快照，以及 GitHub release / master 提交 / NPM / 桌面端更新。",
-    cadence: "页面与软件更新每 15 分钟",
+    cadence: "页面每 30 分钟 · 软件更新每 5 分钟",
+  },
+  app: {
+    label: "手机 App",
+    short: "APP",
+    description: "App Store（iOS）与国内安卓应用商店的 DeepSeek App 版本号和更新时间，苹果/安卓分开记录。",
+    cadence: "每 30 分钟",
   },
   fingerprint: {
     label: "模型指纹",
@@ -36,7 +42,7 @@ export const SOURCES = {
   },
 };
 
-export const SOURCE_ORDER = ["docs", "chat", "platform", "harness", "fingerprint"];
+export const SOURCE_ORDER = ["docs", "chat", "platform", "harness", "app", "fingerprint"];
 
 export const LEVELS = {
   3: { label: "重要", short: "IMPORTANT", hint: "建议尽快看" },

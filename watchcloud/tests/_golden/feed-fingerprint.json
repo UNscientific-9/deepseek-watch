@@ -1,0 +1,9 @@
+{
+  "name": "feed-fingerprint",
+  "path": "/feed/fingerprint.xml",
+  "method": "GET",
+  "status": 200,
+  "contentType": "application/rss+xml; charset=utf-8",
+  "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\">\n  <channel>\n    <title>DeepSeek 观测站 · 模型指纹</title>\n    <link>https://deepseek-watch.pages.dev/source/fingerprint</link>\n    <atom:link href=\"https://deepseek-watch.pages.dev/feed/fingerprint.xml\" rel=\"self\" type=\"application/rss+xml\" />\n    <description>DeepSeek 观测站：模型指纹的公开变化记录。</description>\n    <language>zh-cn</language>\n    <lastBuildDate>Mon, 16 Nov 2026 04:00:00 GMT</lastBuildDate>\n    <ttl>60</ttl>\n    <docs>https://www.rssboard.org/rss-specification</docs>\n    <generator>DeepSeek Signal</generator>\n    <item>\n      <title>[值得看] 模型目录新增 deepseek-v4-pro</title>\n      <link>https://deepseek-watch.pages.dev/e/golden-fingerprint-catalog</link>\n      <guid isPermaLink=\"false\">golden:fingerprint:catalog</guid>\n      <pubDate>Mon, 16 Nov 2026 04:00:00 GMT</pubDate>\n      <category>模型指纹</category>\n      <description>官方 /models 新增 deepseek-v4-pro。\n\n影响：可能有新的模型可用。\n\n建议：查看模型目录与价格页。</description>\n    </item>\n  </channel>\n</rss>\n",
+  "bodySha256": "aa2ac4c01b6f1f21e21f6e791bf401044a459aa6c2f9340c72c38376073f2a52"
+}

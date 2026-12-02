@@ -316,7 +316,7 @@ test("persists push-side capture meta into D1 meta", async () => {
         dead_letter_count: 1,
         backlog_count: 3,
         source_counts: { docs: 100, chat: 20, platform: 5, harness: 2, fingerprint: 1, bogus: 9 },
-        collection_errors: [{ source: "watchsite", detail: "事件目录不存在：D:/events" }],
+        collection_errors: [{ source: "watchsite", detail: "事件目录不存在：/events" }],
         quality_counts: { ok: 90, partial: 12, unknown: 26, bogus: 3 },
       },
     }),
@@ -336,7 +336,7 @@ test("persists push-side capture meta into D1 meta", async () => {
   const sourceCounts = JSON.parse(metaRow(db, "source_counts").args[0]);
   assert.deepEqual(sourceCounts, { docs: 100, chat: 20, platform: 5, harness: 2, fingerprint: 1 });
   const errors = JSON.parse(metaRow(db, "collection_errors").args[0]);
-  assert.deepEqual(errors, [{ source: "watchsite", detail: "事件目录不存在：D:/events" }]);
+  assert.deepEqual(errors, [{ source: "watchsite", detail: "事件目录不存在：/events" }]);
   const qualityCounts = JSON.parse(metaRow(db, "quality_counts").args[0]);
   assert.deepEqual(qualityCounts, { ok: 90, partial: 12, unknown: 26 });
 });

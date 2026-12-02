@@ -83,7 +83,7 @@ const assetVersion = `${version}-${assetHash.digest("hex").slice(0, 10)}`;
 
 const target = path.join(root, "src", "version.js");
 const body = `// 站点版本号：由 scripts/gen-version.mjs 在部署前写入，不要手改。
-// 版本规则见仓库根 CONTRIBUTING.md「提交约定」。
+// 版本规则见仓库根 CONTRIBUTING.md「版本规范」。
 export const SITE_VERSION = "${version}";
 export const SITE_COMMIT = "${commit}";
 export const ASSET_VERSION = "${assetVersion}";

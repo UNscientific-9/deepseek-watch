@@ -1,0 +1,9 @@
+{
+  "name": "healthz",
+  "path": "/healthz",
+  "method": "GET",
+  "status": 200,
+  "contentType": "application/json; charset=utf-8",
+  "body": "{\"ok\":true,\"service\":\"deepseek-watch\",\"time\":\"2026-11-20T04:00:00.000Z\",\"lastIngestAt\":\"2026-11-20T03:58:00.000Z\",\"ageSeconds\":120,\"eventCount\":9,\"catalogCheckedAt\":\"2026-11-20T03:00:00.000Z\",\"catalogAgeSeconds\":3600,\"catalogStale\":false,\"catalogFailStreak\":0,\"sources\":[{\"source\":\"docs\",\"status\":\"ok\",\"lastCheckedAt\":\"2026-11-20T03:58:00.000Z\",\"lastCheckedTs\":1795147080,\"detail\":\"\"},{\"source\":\"chat\",\"status\":\"warn\",\"lastCheckedAt\":\"2026-11-20T03:57:00.000Z\",\"lastCheckedTs\":1795147020,\"detail\":\"请求超时，已连续 2 次，稍后重试\"},{\"source\":\"platform\",\"status\":\"error\",\"lastCheckedAt\":\"2026-11-20T03:56:00.000Z\",\"lastCheckedTs\":1795146960,\"detail\":\"返回 403，未能抓取页面\"},{\"source\":\"harness\",\"status\":\"unknown\",\"lastCheckedAt\":null,\"lastCheckedTs\":0,\"detail\":\"\"},{\"source\":\"app\",\"status\":\"ok\",\"lastCheckedAt\":\"2026-11-20T03:55:00.000Z\",\"lastCheckedTs\":1795146900,\"detail\":\"\"},{\"source\":\"fingerprint\",\"status\":\"ok\",\"lastCheckedAt\":\"2026-11-20T03:50:00.000Z\",\"lastCheckedTs\":1795146600,\"detail\":\"\"}]}",
+  "bodySha256": "211d9d5bc875ad6ad7aa1e89cbbe552a30bbf86b078611455ccf7054a5e46fd9"
+}

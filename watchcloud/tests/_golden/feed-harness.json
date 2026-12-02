@@ -1,0 +1,9 @@
+{
+  "name": "feed-harness",
+  "path": "/feed/harness.xml",
+  "method": "GET",
+  "status": 200,
+  "contentType": "application/rss+xml; charset=utf-8",
+  "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\">\n  <channel>\n    <title>DeepSeek 观测站 · Harness</title>\n    <link>https://deepseek-watch.pages.dev/source/harness</link>\n    <atom:link href=\"https://deepseek-watch.pages.dev/feed/harness.xml\" rel=\"self\" type=\"application/rss+xml\" />\n    <description>DeepSeek 观测站：Harness的公开变化记录。</description>\n    <language>zh-cn</language>\n    <lastBuildDate>Thu, 19 Nov 2026 22:00:00 GMT</lastBuildDate>\n    <ttl>60</ttl>\n    <docs>https://www.rssboard.org/rss-specification</docs>\n    <generator>DeepSeek Signal</generator>\n    <item>\n      <title>[值得看] DSH v0.2.3-alpha.1 发布</title>\n      <link>https://deepseek-watch.pages.dev/e/golden-harness-release</link>\n      <guid isPermaLink=\"false\">golden:harness:release</guid>\n      <pubDate>Thu, 19 Nov 2026 22:00:00 GMT</pubDate>\n      <category>Harness</category>\n      <description>【新增功能】\n・新增功能 A\n・修复问题 B\n\n影响：桌面客户端可以升级。\n\n建议：从官方下载页面更新。</description>\n    </item>\n    <item>\n      <title>[轻微] DSH 仓库有新的提交</title>\n      <link>https://deepseek-watch.pages.dev/e/golden-harness-commit</link>\n      <guid isPermaLink=\"false\">golden:harness:commit</guid>\n      <pubDate>Wed, 18 Nov 2026 22:00:00 GMT</pubDate>\n      <category>Harness</category>\n      <description>检测到 DSH 仓库有提交更新（按口径不报具体数量）。\n\n影响：可能包含尚未发版的改动。\n\n建议：等待下一次发版说明。</description>\n    </item>\n  </channel>\n</rss>\n",
+  "bodySha256": "5bdcd4ae9d42821b9c41f587bb98da7706de04a003e9fe37346290d7c56f994d"
+}

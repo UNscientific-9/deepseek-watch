@@ -1,0 +1,9 @@
+{
+  "name": "ingest-accepted",
+  "path": "/internal/ingest",
+  "method": "POST",
+  "status": 200,
+  "contentType": "application/json; charset=utf-8",
+  "body": "{\"ok\":true,\"event_count\":1,\"rejected_count\":0,\"rejected\":[],\"status_count\":1,\"events\":1,\"statuses\":1,\"models_snapshot\":true,\"sources\":[\"docs\"]}",
+  "bodySha256": "a94f78d3e9151638bee6c85973a113014c1ed34c861413b5b2ed2100987b5b18"
+}

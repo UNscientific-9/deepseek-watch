@@ -4,6 +4,9 @@ import { SOURCE_ORDER } from "./constants.js";
 // 以及明确“未发现可见变化”的记录。数据库里的 level 不改写；展示和筛选统一
 // 通过这个 CASE 读出“展示级别”，避免旧记录继续冒充“重要”。
 const DISPLAY_LEVEL_SQL = `CASE
+  -- 新流水线（pipeline/）显式标记 quality=ok：级别已经过规则 + AI 终审，
+  -- 不能再按旧链路的标题子串规则改写（第 13 条）。
+  WHEN COALESCE(quality, '') = 'ok' THEN level
   WHEN COALESCE(quality, '') = 'internal' THEN 1
   WHEN action LIKE '%历史版本补录%' THEN 1
   WHEN title = '本次为内部调整，未发现界面变化'

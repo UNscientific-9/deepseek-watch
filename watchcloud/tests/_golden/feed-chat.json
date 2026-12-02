@@ -1,0 +1,9 @@
+{
+  "name": "feed-chat",
+  "path": "/feed/chat.xml",
+  "method": "GET",
+  "status": 200,
+  "contentType": "application/rss+xml; charset=utf-8",
+  "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\">\n  <channel>\n    <title>DeepSeek 观测站 · Chat 网页</title>\n    <link>https://deepseek-watch.pages.dev/source/chat</link>\n    <atom:link href=\"https://deepseek-watch.pages.dev/feed/chat.xml\" rel=\"self\" type=\"application/rss+xml\" />\n    <description>DeepSeek 观测站：Chat 网页的公开变化记录。</description>\n    <language>zh-cn</language>\n    <lastBuildDate>Thu, 19 Nov 2026 23:00:00 GMT</lastBuildDate>\n    <ttl>60</ttl>\n    <docs>https://www.rssboard.org/rss-specification</docs>\n    <generator>DeepSeek Signal</generator>\n    <item>\n      <title>[值得看] Chat 输入框新增附件入口</title>\n      <link>https://deepseek-watch.pages.dev/e/golden-chat-attachment</link>\n      <guid isPermaLink=\"false\">golden:chat:attachment</guid>\n      <pubDate>Thu, 19 Nov 2026 23:00:00 GMT</pubDate>\n      <category>Chat 网页</category>\n      <description>输入框右侧出现附件按钮，支持上传图片与文档。\n\n影响：网页端可以更直接地上传文件。\n\n建议：打开 Chat 页面确认入口是否可用。</description>\n    </item>\n  </channel>\n</rss>\n",
+  "bodySha256": "8ec3a41b0d255fc39cc25706754fda57c037ffa66a2ab54950636a10e44e0e57"
+}

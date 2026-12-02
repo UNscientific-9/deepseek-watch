@@ -14,8 +14,8 @@ const MAX_BATCH_STATEMENTS = 50;
 const MAX_TOTAL_STATEMENTS = 500;
 const MAX_SLUG_ATTEMPTS = 20;
 // 变化明细：单条 diff 上限 20,000 字符（D1 单语句 100KB 的安全余量），
-// 每个事件最多 40 组（采集端目前上限 20，留余量）。
-const MAX_CHANGE_GROUPS = 40;
+// 每个事件最多 100 组（与采集端上限对齐，保证「完整对比」不被截断）。
+const MAX_CHANGE_GROUPS = 100;
 const MAX_DIFF_CHARS = 20_000;
 const MAX_CHANGE_BULLETS = 8;
 const MAX_CHANGE_BULLET_CHARS = 500;
@@ -55,6 +55,15 @@ function checkedText(value, limit) {
   const raw = String(value ?? "").trim();
   if (raw.length <= limit) return raw;
   return charLength(raw) > limit ? null : raw;
+}
+
+// 字符串数组的通用清洗：去掉空串 → 只留前 limit 条 → 逐条按码点限长。
+function pickStrings(value, limit, maxChars) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item) => typeof item === "string" && item.trim())
+    .slice(0, limit)
+    .map((item) => text(item, maxChars));
 }
 
 function httpUrl(value) {
@@ -119,12 +128,7 @@ function booleanFlag(value) {
 
 function normalizeChange(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const bullets = Array.isArray(raw.bullets)
-    ? raw.bullets
-        .filter((item) => typeof item === "string" && item.trim())
-        .slice(0, MAX_CHANGE_BULLETS)
-        .map((item) => text(item, MAX_CHANGE_BULLET_CHARS))
-    : [];
+  const bullets = pickStrings(raw.bullets, MAX_CHANGE_BULLETS, MAX_CHANGE_BULLET_CHARS);
   const diff = truncateDiff(raw.diff);
   return {
     idx: 0,
@@ -194,12 +198,7 @@ export function normalizeEventDetailed(raw, nowTs = Math.floor(Date.now() / 1000
   if (pageUrl === null) return { event: null, reason: "invalid page_url" };
   if (archiveUrl === null) return { event: null, reason: "invalid archive_url" };
 
-  const evidence = Array.isArray(raw.evidence)
-    ? raw.evidence
-        .filter((item) => typeof item === "string" && item.trim())
-        .slice(0, MAX_EVIDENCE)
-        .map((item) => text(item, MAX_EVIDENCE_CHARS))
-    : [];
+  const evidence = pickStrings(raw.evidence, MAX_EVIDENCE, MAX_EVIDENCE_CHARS);
 
   if (!raw.payload || typeof raw.payload !== "object" || Array.isArray(raw.payload)) {
     return { event: null, reason: "invalid payload" };
@@ -363,21 +362,14 @@ function normalizePushMeta(raw) {
     const eventCount = int(raw.event_count, -1);
     if (eventCount >= 0) values.event_count = String(eventCount);
   }
-  const sourceCounts = normalizeCounts(raw.source_counts, SOURCE_ORDER);
-  if (sourceCounts) {
-    const json = fitJsonMeta(sourceCounts);
-    if (json) values.source_counts = json;
-  }
-  const collectionErrors = normalizeCollectionErrors(raw.collection_errors);
-  if (collectionErrors) {
-    const json = fitJsonMeta(collectionErrors);
-    if (json) values.collection_errors = json;
-  }
-  const qualityCounts = normalizeCounts(raw.quality_counts, [...QUALITY_VALUES, "unknown"]);
-  if (qualityCounts) {
-    const json = fitJsonMeta(qualityCounts);
-    if (json) values.quality_counts = json;
-  }
+  // 归一化 -> 限长 -> 落值，三处同一个套路；长度超限就整条不落库（不截半截 JSON）。
+  const putJson = (key, normalized) => {
+    const json = normalized ? fitJsonMeta(normalized) : null;
+    if (json) values[key] = json;
+  };
+  putJson("source_counts", normalizeCounts(raw.source_counts, SOURCE_ORDER));
+  putJson("collection_errors", normalizeCollectionErrors(raw.collection_errors));
+  putJson("quality_counts", normalizeCounts(raw.quality_counts, [...QUALITY_VALUES, "unknown"]));
   // D2：本轮推送结果计数（成功/被拒/死信/积压）。非负整数才收，缺字段保持「暂无」。
   for (const key of [
     "new_event_count",
@@ -426,21 +418,18 @@ async function assignSlugs(env, events) {
   }
   if (!unresolved.length) return;
 
-  // 只有真正冲突的事件才生成候选，并再一次批量查回候选占用；仍是常数条查询。
+  // 只有真正冲突的事件才生成候选（每个事件只算一次），并再一次批量查回候选占用。
+  const candidatesByEvent = unresolved.map((event) => [event, slugSuffixCandidates(event)]);
   const candidateOwners = await getSlugOwners(
     env.DB,
-    unresolved.flatMap((event) => slugSuffixCandidates(event)),
+    candidatesByEvent.flatMap(([, candidates]) => candidates),
   );
-  for (const event of unresolved) {
-    let chosen = "";
-    for (const candidate of slugSuffixCandidates(event)) {
+  for (const [event, candidates] of candidatesByEvent) {
+    const chosen = candidates.find((candidate) => {
       const usedBy = usedSlugs.get(candidate);
       const owner = candidateOwners.get(candidate);
-      if ((!usedBy || usedBy === event.id) && (!owner || owner === event.id)) {
-        chosen = candidate;
-        break;
-      }
-    }
+      return (!usedBy || usedBy === event.id) && (!owner || owner === event.id);
+    });
     // 极端情况下 20 个候选全冲突：返回固定后缀，交给数据库唯一约束兜底。
     event.slug = chosen || `${event.slug.slice(0, 100)}-${shortHash(`${event.id}#fallback`)}`;
     usedSlugs.set(event.slug, event.id);
@@ -500,8 +489,9 @@ function eventStatement(env, event, nowTs) {
   );
 }
 
-// 按事件分组建语句：主行 + DELETE + 逐条 INSERT 必须整组落在同一个 batch，
-// 避免 50 条边界把事件组切开，第二批失败时留下「主行 + 半个明细组」（P2-17）。
+// 按事件分组建语句：常规事件组整组落在同一个 batch，避免 50 条边界把事件组切开。
+// 单组本身超过 50 条时按顺序拆成多批（P2-17 担心的「半组」由 changed_ts 版本守卫兜住：
+// 重试会重新 DELETE + INSERT，不会用旧证据覆盖新明细）。
 async function runStatements(env, eventGroups, statusStatements, metaStatements) {
   let batch = [];
   const flush = async () => {
@@ -512,7 +502,15 @@ async function runStatements(env, eventGroups, statusStatements, metaStatements)
   };
   for (const group of eventGroups) {
     if (group.length > MAX_BATCH_STATEMENTS) {
-      throw new Error(`event statement group too large: ${group.length}`);
+      // 单个事件的变化组本身就超过拼批预算（主行 1 + DELETE 1 + 最多 100 条明细）。
+      // 不能 throw：那会让整批请求 500，同批其它事件一起失败，重试还是同样失败。
+      // 也不能丢明细：按顺序切成多批发送——主行 + DELETE 永远在第一批，后续批失败时
+      // 重试会重新执行 DELETE + INSERT（都带 changed_ts 版本守卫），最终一致。
+      await flush();
+      for (let offset = 0; offset < group.length; offset += MAX_BATCH_STATEMENTS) {
+        await env.DB.batch(group.slice(offset, offset + MAX_BATCH_STATEMENTS));
+      }
+      continue;
     }
     if (batch.length + group.length > MAX_BATCH_STATEMENTS) await flush();
     batch.push(...group);
@@ -566,6 +564,53 @@ function eventChangesStatements(env, event, nowTs) {
   return statements;
 }
 
+// 状态行先 upsert 快照，再按 lastCheckedTs 记一条历史（同一次巡检只记一条，重推不堆积）。
+// 两段 SQL 是线上契约，模板字面量逐字节照搬，缩进不动。
+function buildStatusStatements(env, statuses, nowTs) {
+  const statements = [];
+  for (const status of statuses) {
+    statements.push(
+      env.DB.prepare(
+          `INSERT INTO source_status
+             (source, label, last_checked_ts, last_success_ts, last_event_ts, status, detail, updated_ts)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(source) DO UPDATE SET
+             label = excluded.label,
+             last_checked_ts = excluded.last_checked_ts,
+             last_success_ts = excluded.last_success_ts,
+             last_event_ts = excluded.last_event_ts,
+             status = excluded.status,
+             detail = excluded.detail,
+             updated_ts = excluded.updated_ts`,
+      ).bind(
+        status.source,
+        status.label,
+        status.lastCheckedTs,
+        status.lastSuccessTs,
+        status.lastEventTs,
+        status.status,
+        status.detail,
+        status.updatedTs || nowTs,
+      ),
+    );
+    if (!status.lastCheckedTs) continue;
+    statements.push(
+      env.DB.prepare(
+            `INSERT OR IGNORE INTO status_history
+               (source, status, checked_ts, detail, created_ts)
+             VALUES (?, ?, ?, ?, ?)`,
+      ).bind(
+        status.source,
+        status.status,
+        status.lastCheckedTs,
+        status.detail,
+        nowTs,
+      ),
+    );
+  }
+  return statements;
+}
+
 async function readBodyLimited(request, maxBytes) {
   if (!request.body) return "";
   const reader = request.body.getReader();
@@ -599,43 +644,49 @@ async function readBodyLimited(request, maxBytes) {
   return new TextDecoder("utf-8", { fatal: false }).decode(merged);
 }
 
+// 统一错误响应形状：{ ok: false, error, ...extra }，HTTP 状态由调用处给。
+function reject(error, status, extra = {}) {
+  return json({ ok: false, error, ...extra }, status);
+}
+
 export async function handleIngest(request, env) {
   if (!authOk(request, env)) {
-    return json({ ok: false, error: "unauthorized" }, 401);
+    return reject("unauthorized", 401);
   }
   const contentType = request.headers.get("content-type") || "";
   if (!contentType.toLowerCase().includes("application/json")) {
-    return json({ ok: false, error: "content-type must be application/json" }, 415);
+    return reject("content-type must be application/json", 415);
   }
   const declaredLength = Number(request.headers.get("content-length") || 0);
   if (declaredLength > MAX_BODY_BYTES) {
-    return json({ ok: false, error: "payload too large" }, 413);
+    return reject("payload too large", 413);
   }
 
   const rawBody = await readBodyLimited(request, MAX_BODY_BYTES);
   if (rawBody === null) {
-    return json({ ok: false, error: "payload too large" }, 413);
+    return reject("payload too large", 413);
   }
 
   let body;
   try {
     body = JSON.parse(rawBody);
   } catch {
-    return json({ ok: false, error: "invalid json" }, 400);
+    return reject("invalid json", 400);
   }
   if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return json({ ok: false, error: "invalid body" }, 400);
+    return reject("invalid body", 400);
   }
 
   if (body.events !== undefined && !Array.isArray(body.events)) {
-    return json({ ok: false, error: "events must be an array" }, 400);
+    return reject("events must be an array", 400);
   }
   if (body.statuses !== undefined && !Array.isArray(body.statuses)) {
-    return json({ ok: false, error: "statuses must be an array" }, 400);
+    return reject("statuses must be an array", 400);
   }
-  const rawEvents = Array.isArray(body.events) ? body.events : [];
+  // 上面已挡掉「有值但不是数组」，所以这里缺省即空数组。
+  const rawEvents = body.events ?? [];
   if (rawEvents.length > MAX_EVENTS) {
-    return json({ ok: false, error: "too many events" }, 400);
+    return reject("too many events", 400);
   }
   const nowTs = Math.floor(Date.now() / 1000);
   const events = [];
@@ -647,30 +698,28 @@ export async function handleIngest(request, env) {
     } else {
       rejected.push({
         index,
-        id: item && typeof item === "object" && typeof item.id === "string"
-          ? text(item.id, 220)
-          : "",
+        id: typeof item?.id === "string" ? text(item.id, 220) : "",
         reason: outcome.reason,
       });
     }
   });
 
-  const rawStatuses = Array.isArray(body.statuses) ? body.statuses : [];
+  const rawStatuses = body.statuses ?? [];
   if (rawStatuses.length > MAX_STATUSES) {
-    return json({ ok: false, error: "too many statuses" }, 400);
+    return reject("too many statuses", 400);
   }
   const statuses = rawStatuses.map(normalizeStatus);
-  if (statuses.some((status) => status === null)) {
-    return json({ ok: false, error: "invalid status" }, 400);
+  if (statuses.includes(null)) {
+    return reject("invalid status", 400);
   }
 
   if (
     body.meta !== undefined &&
     (!body.meta || typeof body.meta !== "object" || Array.isArray(body.meta))
   ) {
-    return json({ ok: false, error: "meta must be an object" }, 400);
+    return reject("meta must be an object", 400);
   }
-  const rawModelsSnapshot = body.meta && body.meta.models_snapshot;
+  const rawModelsSnapshot = body.meta?.models_snapshot;
   const modelsSnapshotJson = normalizeModelsSnapshot(rawModelsSnapshot);
   if (rawModelsSnapshot !== undefined && modelsSnapshotJson === null) {
     // 快照是辅助展示数据，坏了不能连累同批事件全部被拒；下一轮推送会再带。
@@ -679,58 +728,15 @@ export async function handleIngest(request, env) {
 
   await assignSlugs(env, events);
 
+  // 分组的同时把语句数算出来：不需要先把所有组建好再 reduce 一遍。
   const eventGroups = [];
+  let eventStatementCount = 0;
   for (const event of events) {
-    eventGroups.push([
-      eventStatement(env, event, nowTs),
-      ...eventChangesStatements(env, event, nowTs),
-    ]);
+    const group = [eventStatement(env, event, nowTs), ...eventChangesStatements(env, event, nowTs)];
+    eventGroups.push(group);
+    eventStatementCount += group.length;
   }
-  const statusStatements = [];
-  if (statuses.length) {
-    for (const status of statuses) {
-      statusStatements.push(
-        env.DB.prepare(
-          `INSERT INTO source_status
-             (source, label, last_checked_ts, last_success_ts, last_event_ts, status, detail, updated_ts)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(source) DO UPDATE SET
-             label = excluded.label,
-             last_checked_ts = excluded.last_checked_ts,
-             last_success_ts = excluded.last_success_ts,
-             last_event_ts = excluded.last_event_ts,
-             status = excluded.status,
-             detail = excluded.detail,
-             updated_ts = excluded.updated_ts`,
-        ).bind(
-          status.source,
-          status.label,
-          status.lastCheckedTs,
-          status.lastSuccessTs,
-          status.lastEventTs,
-          status.status,
-          status.detail,
-          status.updatedTs || nowTs,
-        ),
-      );
-      // 同一次实际巡检只记一条历史；推送器每 5 分钟重复状态时不会重复堆积。
-      if (status.lastCheckedTs) {
-        statusStatements.push(
-          env.DB.prepare(
-            `INSERT OR IGNORE INTO status_history
-               (source, status, checked_ts, detail, created_ts)
-             VALUES (?, ?, ?, ?, ?)`,
-          ).bind(
-            status.source,
-            status.status,
-            status.lastCheckedTs,
-            status.detail,
-            nowTs,
-          ),
-        );
-      }
-    }
-  }
+  const statusStatements = buildStatusStatements(env, statuses, nowTs);
   const metaStatements = [];
   metaStatements.push(
     metaStatement(env, "last_ingest", JSON.stringify({ events: events.length, statuses: statuses.length }), nowTs),
@@ -745,26 +751,19 @@ export async function handleIngest(request, env) {
   }
 
   const statementCount =
-    eventGroups.reduce((sum, group) => sum + group.length, 0) +
-    statusStatements.length +
-    metaStatements.length;
+    eventStatementCount + statusStatements.length + metaStatements.length;
   if (statementCount > MAX_TOTAL_STATEMENTS) {
-    return json(
-      {
-        ok: false,
-        error: "too many statements",
-        statement_count: statementCount,
-        max_statements: MAX_TOTAL_STATEMENTS,
-      },
-      400,
-    );
+    return reject("too many statements", 400, {
+      statement_count: statementCount,
+      max_statements: MAX_TOTAL_STATEMENTS,
+    });
   }
 
   try {
     await runStatements(env, eventGroups, statusStatements, metaStatements);
   } catch (error) {
     console.error("ingest failed", error);
-    return json({ ok: false, error: "database error" }, 500);
+    return reject("database error", 500);
   }
   return json({
     ok: true,

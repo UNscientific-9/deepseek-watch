@@ -58,32 +58,38 @@ function secure(response) {
   });
 }
 
+// 所有响应都走这里：统一加安全头，避免每处自己 new Response 漏掉。
+function respond(body, status, headers) {
+  return secure(new Response(body, { status, headers }));
+}
+
 function html(body, status = 200) {
-  return secure(
-    new Response(body, {
-      status,
-      headers: {
-        "content-type": "text/html; charset=utf-8",
-        // 200 页面缓存 60 秒；404 不缓存，避免刚出现的事件链接被旧 404 挡住；
-        // 5xx 一律 no-store，D1 瞬断恢复后用户 / 爬虫不能继续看到缓存的错误页（P2-18）。
-        "cache-control":
-          status === 200 ? "public, max-age=60, stale-while-revalidate=300" : "no-store",
-        ...(status === 503 ? { "retry-after": "60" } : {}),
-      },
-    }),
-  );
+  return respond(body, status, {
+    "content-type": "text/html; charset=utf-8",
+    // 200 页面缓存 60 秒；404 不缓存，避免刚出现的事件链接被旧 404 挡住；
+    // 5xx 一律 no-store，D1 瞬断恢复后用户 / 爬虫不能继续看到缓存的错误页（P2-18）。
+    "cache-control": status === 200 ? "public, max-age=60, stale-while-revalidate=300" : "no-store",
+    ...(status === 503 ? { "retry-after": "60" } : {}),
+  });
 }
 
 function text(body, contentType, status = 200, cacheControl = "no-store", extraHeaders = {}) {
-  return secure(
-    new Response(body, {
-      status,
-      headers: {
-        "content-type": contentType,
-        "cache-control": cacheControl,
-        ...extraHeaders,
-      },
-    }),
+  return respond(body, status, {
+    "content-type": contentType,
+    "cache-control": cacheControl,
+    ...extraHeaders,
+  });
+}
+
+// 纯文本响应（405 / 429 / 依赖 D1 的接口 503）统一 content-type 与 no-store；
+// retryAfter 只在需要时带，提示调用方 / 爬虫稍后重试，别把错误当成正常结果。
+function plain(message, status, retryAfter) {
+  return text(
+    message,
+    "text/plain; charset=utf-8",
+    status,
+    "no-store",
+    retryAfter === undefined ? {} : { "retry-after": String(retryAfter) },
   );
 }
 
@@ -144,12 +150,7 @@ function clampPage(url, page, total, limit) {
   const target = new URL(url);
   if (maxPage > 1) target.searchParams.set("page", String(maxPage));
   else target.searchParams.delete("page");
-  return secure(
-    new Response(null, {
-      status: 302,
-      headers: { location: target.toString(), "cache-control": "no-store" },
-    }),
-  );
+  return respond(null, 302, { location: target.toString(), "cache-control": "no-store" });
 }
 
 function qValue(url) {
@@ -171,11 +172,20 @@ function parseTimestamp(value) {
   return Number.isFinite(millis) ? Math.floor(millis / 1000) : null;
 }
 
+// meta 里的计数一律按「非负整数，坏值 null」归一化。
+function nonNegativeInt(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 ? Math.trunc(number) : null;
+}
+
+// epoch 秒 -> ISO 字符串（healthz 对外统一用 ISO）。
+function isoSeconds(ts) {
+  return new Date(ts * 1000).toISOString();
+}
+
 function metaNumber(entry) {
   const raw = String(entry?.value ?? "").trim();
-  if (!raw) return null;
-  const value = Number(raw);
-  return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : null;
+  return raw ? nonNegativeInt(raw) : null;
 }
 
 function metaJson(entry, expected) {
@@ -187,27 +197,24 @@ function metaJson(entry, expected) {
     if (expected === "object") {
       return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
     }
-    return parsed;
+    return null;
   } catch {
     return null;
   }
+}
+
+// meta 里的 JSON 计数表：解析失败或空对象都当作「没有」，交给模板显示「暂无」。
+function metaCounts(entry) {
+  const parsed = metaJson(entry, "object");
+  return parsed && Object.keys(parsed).length ? parsed : null;
 }
 
 // 状态页「采集与推送」面板的数据都来自 meta；任何一项读不到都返回 null，由模板显示「暂无」。
 function pushPanelData(metaValues, qualityByDb) {
   const meta = metaValues || {};
   const qualityFromDb = qualityByDb && Object.keys(qualityByDb).length ? qualityByDb : null;
-  const qualityFromPushRaw = metaJson(meta.quality_counts, "object");
-  const qualityFromPush =
-    qualityFromPushRaw && Object.keys(qualityFromPushRaw).length ? qualityFromPushRaw : null;
-  const sourceCountsRaw = metaJson(meta.source_counts, "object");
-  const sourceCounts =
-    sourceCountsRaw && Object.keys(sourceCountsRaw).length ? sourceCountsRaw : null;
   const snapshot = metaJson(meta.models_snapshot, "object");
-  const checkedTs = snapshot ? parseTimestamp(snapshot.checked_at) : null;
-  const failStreak = Number(snapshot?.catalog_fail_streak);
-  const incompleteStreak = Number(snapshot?.catalog_incomplete_streak);
-  const lastError = String(snapshot?.catalog_last_error || "").trim().slice(0, 200);
+  const checkedTs = parseTimestamp(snapshot?.checked_at);
   return {
     lastPushTs: parseTimestamp(meta.last_push_ts?.value) ?? parseTimestamp(meta.last_ingest_at?.value),
     eventCount: metaNumber(meta.event_count),
@@ -216,20 +223,17 @@ function pushPanelData(metaValues, qualityByDb) {
     rejectedCount: metaNumber(meta.rejected_count),
     deadLetterCount: metaNumber(meta.dead_letter_count),
     backlogCount: metaNumber(meta.backlog_count),
-    sourceCounts,
+    sourceCounts: metaCounts(meta.source_counts),
     collectionErrors: metaJson(meta.collection_errors, "array"),
-    qualityCounts: qualityFromDb || qualityFromPush,
+    qualityCounts: qualityFromDb || metaCounts(meta.quality_counts),
     catalog:
       checkedTs === null
         ? null
         : {
             checkedTs,
-            failStreak: Number.isFinite(failStreak) && failStreak >= 0 ? Math.trunc(failStreak) : null,
-            incompleteStreak:
-              Number.isFinite(incompleteStreak) && incompleteStreak >= 0
-                ? Math.trunc(incompleteStreak)
-                : null,
-            lastError,
+            failStreak: nonNegativeInt(snapshot?.catalog_fail_streak),
+            incompleteStreak: nonNegativeInt(snapshot?.catalog_incomplete_streak),
+            lastError: String(snapshot?.catalog_last_error || "").trim().slice(0, 200),
           },
   };
 }
@@ -239,12 +243,14 @@ async function home(request, env, url) {
   const activeLevel = levelValue(url);
   const page = parsePage(url);
   const limit = 20;
-  const [{ items, total }, common] = await Promise.all([
-    listEvents(env.DB, { q, level: activeLevel || null, limit, offset: (page - 1) * limit }),
+  const offset = (page - 1) * limit;
+  const nowTs = Math.floor(Date.now() / 1000);
+  const [{ items, total }, common, recentCount] = await Promise.all([
+    listEvents(env.DB, { q, level: activeLevel || null, limit, offset }),
     commonData(env),
+    countEventsBetween(env.DB, nowTs - 86400, nowTs + 1).catch(() => 0),
   ]);
   const totalAll = totalFromCounts(common.counts);
-  const nowTs = Math.floor(Date.now() / 1000);
   const redirected = clampPage(url, page, total, limit);
   if (redirected) return redirected;
   return html(
@@ -252,9 +258,10 @@ async function home(request, env, url) {
       events: items,
       total,
       totalAll,
+      recentCount,
       nowTs,
       limit,
-      offset: (page - 1) * limit,
+      offset,
       q,
       activeSource: "",
       activeLevel,
@@ -270,8 +277,9 @@ async function sourcePage(request, env, url, source) {
   const q = qValue(url);
   const page = parsePage(url);
   const limit = 20;
+  const offset = (page - 1) * limit;
   const [{ items, total }, common, modelsMeta] = await Promise.all([
-    listEvents(env.DB, { source, q, level: activeLevel || null, limit, offset: (page - 1) * limit }),
+    listEvents(env.DB, { source, q, level: activeLevel || null, limit, offset }),
     commonData(env),
     source === "fingerprint"
       ? getMeta(env.DB, "models_snapshot").catch(() => null)
@@ -279,29 +287,21 @@ async function sourcePage(request, env, url, source) {
   ]);
   const redirected = clampPage(url, page, total, limit);
   if (redirected) return redirected;
-  let modelsSnapshot = null;
-  if (modelsMeta && modelsMeta.value) {
-    try {
-      const parsed = JSON.parse(modelsMeta.value);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        modelsSnapshot = parsed;
-      }
-    } catch {
-      // 快照损坏时页面仍然要能打开；下面会显示“暂时没有快照”。
-    }
-  }
+  // 快照损坏时页面仍然要能打开；下面会显示“暂时没有快照”。
+  const modelsSnapshot = metaJson(modelsMeta, "object");
   return html(
     renderSource({
       source,
       events: items,
       total,
       limit,
-      offset: (page - 1) * limit,
+      offset,
       activeLevel,
       q,
       counts: common.counts,
       siteUrl: siteUrl(request, env),
       modelsSnapshot,
+      nowTs: Math.floor(Date.now() / 1000),
     }),
   );
 }
@@ -365,16 +365,8 @@ async function statusPage(request, env) {
     countEventsBetween(env.DB, todayStart, todayStart + 86400).catch(() => 0),
     getStatusHistory(env.DB).catch(() => ({})),
   ]);
-  if (common.error) {
-    // 状态页的全部内容都来自 D1；读不到时不能伪装成「正常但没数据」的 200。
-    return text(
-      "状态数据暂时不可用，请稍后重试。",
-      "text/plain; charset=utf-8",
-      503,
-      "no-store",
-      { "retry-after": "60" },
-    );
-  }
+  // 状态页的全部内容都来自 D1；读不到时不能伪装成「正常但没数据」的 200。
+  if (common.error) return plain("状态数据暂时不可用，请稍后重试。", 503, 60);
   const totalEvents = totalFromCounts(common.counts);
   const lastIngest = parseTimestamp(metaValues.last_ingest_at?.value);
   return html(
@@ -431,15 +423,7 @@ async function feed(request, env, context, source = "") {
   const body = renderFeed({ events: items, source, siteUrl: base });
   const etag = `W/"${hashString(body)}"`;
   if (request.headers.get("if-none-match") === etag) {
-    return secure(
-      new Response(null, {
-        status: 304,
-        headers: {
-          "cache-control": "no-store, max-age=0",
-          etag,
-        },
-      }),
-    );
+    return respond(null, 304, { "cache-control": "no-store, max-age=0", etag });
   }
   return text(
     body,
@@ -460,19 +444,13 @@ async function sitemap(request, env) {
     // 读失败时不能返回只含固定页面的 200 空图：爬虫 / IndexNow 会当成
     // 「站点没有内容」并缓存一小时。503 + no-store 让调用方稍后重试。
     console.error("sitemap failed", error);
-    return text(
-      "Sitemap temporarily unavailable",
-      "text/plain; charset=utf-8",
-      503,
-      "no-store",
-      { "retry-after": "300" },
-    );
+    return plain("Sitemap temporarily unavailable", 503, 300);
   }
   return text(renderSitemap(items, base), "application/xml; charset=utf-8", 200, "public, max-age=3600");
 }
 
 const INGEST_STALE_SECONDS = 15 * 60;
-// 指纹 30 分钟一轮，页面 15 分钟一轮；90 分钟还没更新就算采集端停摆，
+// 指纹 30 分钟一轮，Chat/Platform 页面 5 分钟、Harness 页面 30 分钟一轮；90 分钟还没更新就算采集端停摆，
 // 但推送器自己每 5 分钟仍会刷新 last_ingest_at，所以必须单独看 source_status。
 const SOURCE_STALE_SECONDS = 90 * 60;
 // 模型目录名义上每 5 分钟检查一次；超过 24 小时没刷新就认为站点展示的目录已经过期（P2-19）。
@@ -501,58 +479,55 @@ async function health(env) {
     eventCount = count;
     lastIngestTs = Number.parseInt(String(meta?.value ?? ""), 10) || 0;
     statuses = Array.isArray(rows) ? rows : [];
-    try {
-      const snapshot = JSON.parse(String(catalogMeta?.value || ""));
-      const checkedTs = parseTimestamp(snapshot?.checked_at);
-      if (checkedTs !== null) {
-        catalogCheckedAt = new Date(checkedTs * 1000).toISOString();
-        catalogAgeSeconds = Math.max(0, nowTs - checkedTs);
-        catalogStale = catalogAgeSeconds > CATALOG_STALE_SECONDS;
-      }
-      const failStreak = Number(snapshot?.catalog_fail_streak);
-      if (Number.isFinite(failStreak) && failStreak >= 0) catalogFailStreak = Math.trunc(failStreak);
-    } catch {
-      // 快照损坏按「暂无目录信息」处理，不额外制造 503。
+    // 快照损坏按「暂无目录信息」处理，不额外制造 503。
+    const snapshot = metaJson(catalogMeta, "object");
+    const checkedTs = parseTimestamp(snapshot?.checked_at);
+    if (checkedTs !== null) {
+      catalogCheckedAt = isoSeconds(checkedTs);
+      catalogAgeSeconds = Math.max(0, nowTs - checkedTs);
+      catalogStale = catalogAgeSeconds > CATALOG_STALE_SECONDS;
     }
+    catalogFailStreak = nonNegativeInt(snapshot?.catalog_fail_streak);
   } catch (error) {
     console.error("health check failed", error);
     problems.push("database_unavailable");
   }
 
   const ageSeconds = lastIngestTs > 0 ? Math.max(0, nowTs - lastIngestTs) : null;
-  if (!problems.length) {
-    if (!lastIngestTs) problems.push("ingest_missing");
-    else if (ageSeconds > INGEST_STALE_SECONDS) problems.push("ingest_stale");
-  }
+  // 对外只报第一个问题（error 字段），problems 里保留完整列表；采集链路本身已经坏了，
+  // 就不再叠加采集端 / 目录类问题，避免噪音盖住根因。
+  const firstProblem = (name) => {
+    if (!problems.length) problems.push(name);
+  };
+  if (!lastIngestTs) firstProblem("ingest_missing");
+  else if (ageSeconds > INGEST_STALE_SECONDS) firstProblem("ingest_stale");
 
   // 采集端全挂时 watchsite 仍会推送空事件 + error 状态并刷新 last_ingest_at。
   // 这里补上来源健康度：全部 error，或所有来源都超过 90 分钟未更新，都算不健康。
-  const checkedTs = statuses.map((item) => Number(item.lastCheckedTs) || 0).filter(Boolean);
-  const newestSourceTs = checkedTs.length ? Math.max(...checkedTs) : 0;
-  const sourcesReport = statuses.map((item) => ({
-    source: item.source,
-    status: item.status,
-    lastCheckedAt:
-      Number(item.lastCheckedTs) > 0
-        ? new Date(Number(item.lastCheckedTs) * 1000).toISOString()
-        : null,
-    lastCheckedTs: Number(item.lastCheckedTs) || 0,
-    detail: item.detail,
-  }));
-  if (!problems.length && statuses.length) {
-    if (statuses.every((item) => item.status === "error")) {
-      problems.push("sources_all_error");
-    } else if (newestSourceTs && nowTs - newestSourceTs > SOURCE_STALE_SECONDS) {
-      problems.push("sources_stale");
+  const checkedTsOf = (item) => Number(item.lastCheckedTs) || 0;
+  const newestSourceTs = Math.max(0, ...statuses.map(checkedTsOf));
+  if (statuses.length) {
+    if (statuses.every((item) => item.status === "error")) firstProblem("sources_all_error");
+    else if (newestSourceTs && nowTs - newestSourceTs > SOURCE_STALE_SECONDS) {
+      firstProblem("sources_stale");
     }
   }
+  const sourcesReport = statuses.map((item) => {
+    const itemCheckedTs = checkedTsOf(item);
+    return {
+      source: item.source,
+      status: item.status,
+      lastCheckedAt: itemCheckedTs > 0 ? isoSeconds(itemCheckedTs) : null,
+      lastCheckedTs: itemCheckedTs,
+      detail: item.detail,
+    };
+  });
   // 目录陈旧单独报：推送链路可能正常，但站点展示的模型目录已经是旧快照（P2-19）。
-  if (!problems.length && catalogStale) problems.push("catalog_stale");
+  if (catalogStale) firstProblem("catalog_stale");
   // 连续多次检查失败也要进健康检查，避免「上次成功还新鲜」掩盖目录接口已经挂掉（P2-19）。
-  if (!problems.length && catalogFailStreak !== null && catalogFailStreak >= 3) {
-    problems.push("catalog_failing");
-  }
+  if (catalogFailStreak >= 3) firstProblem("catalog_failing");
   if (!tokenConfigured) problems.push("ingest_token_missing");
+
 
   return json(
     {
@@ -560,7 +535,7 @@ async function health(env) {
       service: "deepseek-watch",
       time: new Date(now).toISOString(),
       // 推送端每次成功 ingest 都会写 meta.last_ingest_at（epoch 秒），这里转成 ISO 便于告警系统直接读取。
-      lastIngestAt: lastIngestTs > 0 ? new Date(lastIngestTs * 1000).toISOString() : null,
+      lastIngestAt: lastIngestTs > 0 ? isoSeconds(lastIngestTs) : null,
       ageSeconds,
       eventCount,
       catalogCheckedAt,
@@ -575,8 +550,35 @@ async function health(env) {
 }
 
 function methodNotAllowed() {
-  return text("Method Not Allowed", "text/plain; charset=utf-8", 405);
+  return plain("Method Not Allowed", 405);
 }
+
+// 限流分桶：ingest 用更严格的桶；健康检查、RSS 与普通页面各一个。
+const RATE_KINDS = { "/internal/ingest": "ingest", "/healthz": "health" };
+const rateLimitKind = (path) =>
+  RATE_KINDS[path] || (path.startsWith("/feed") ? "feed" : "page");
+
+// 精确路径 -> 处理函数；参数统一成同一个 route 上下文。
+const EXACT_ROUTES = new Map([
+  ["/healthz", ({ env }) => health(env).then(secure)],
+  ["/", ({ request, env, url }) => home(request, env, url)],
+  ["/about", ({ request, env }) => aboutPage(request, env)],
+  ["/subscribe", ({ request, env }) => html(renderSubscribe({ siteUrl: siteUrl(request, env) }))],
+  ["/status", ({ request, env }) => statusPage(request, env)],
+  ["/feed.xml", ({ request, env, context }) => feed(request, env, context)],
+  ["/robots.txt", ({ request, env }) => text(renderRobots(siteUrl(request, env)), "text/plain; charset=utf-8", 200, "public, max-age=3600")],
+  ["/sitemap.xml", ({ request, env }) => sitemap(request, env)],
+]);
+
+// 带参数的路由：顺序即优先级，来源名先校验再进页面。
+const PATTERN_ROUTES = [
+  [/^\/feed\/([a-z-]+)\.xml$/, ({ request, env, context }, id) =>
+    isSource(id) ? feed(request, env, context, id) : notFound(request, env)],
+  [/^\/source\/([a-z-]+)$/, ({ request, env, url }, id) =>
+    isSource(id) ? sourcePage(request, env, url, id) : notFound(request, env)],
+  [/^\/e\/([a-z0-9-]+)\/changes$/, ({ request, env, url }, slug) => changesPage(request, env, url, slug)],
+  [/^\/e\/([a-z0-9-]+)$/, ({ request, env, url }, slug) => detailPage(request, env, url, slug)],
+];
 
 export async function onRequest(context) {
   const { request, env } = context;
@@ -586,19 +588,9 @@ export async function onRequest(context) {
 
   try {
     // 先做应用层限流，恶意请求不进入 D1；ingest 单独用更严格的桶。
-    const rateKind =
-      path === "/internal/ingest"
-        ? "ingest"
-        : path === "/healthz"
-          ? "health"
-          : path.startsWith("/feed")
-            ? "feed"
-            : "page";
-    const limit = rateLimit(request, rateKind);
+    const limit = rateLimit(request, rateLimitKind(path));
     if (limit.limited) {
-      return text("Too Many Requests", "text/plain; charset=utf-8", 429, "no-store", {
-        "retry-after": String(limit.retryAfter),
-      });
+      return plain("Too Many Requests", 429, limit.retryAfter);
     }
 
     if (path === "/internal/ingest") {
@@ -607,48 +599,35 @@ export async function onRequest(context) {
     }
     if (method !== "GET" && method !== "HEAD") return methodNotAllowed();
 
-    if (path === "/healthz") return secure(await health(env));
-    if (path === "/") return await home(request, env, url);
-    if (path === "/about") return await aboutPage(request, env);
-    if (path === "/subscribe") return html(renderSubscribe({ siteUrl: siteUrl(request, env) }));
-    if (path === "/status") return await statusPage(request, env);
-    if (path === "/feed.xml") return await feed(request, env, context);
-    if (path === "/robots.txt") {
-      return text(renderRobots(siteUrl(request, env)), "text/plain; charset=utf-8", 200, "public, max-age=3600");
+    const route = { request, env, url, context };
+    const exact = EXACT_ROUTES.get(path);
+    if (exact) return await exact(route);
+    for (const [pattern, handler] of PATTERN_ROUTES) {
+      const match = path.match(pattern);
+      if (match) return await handler(route, match[1]);
     }
-    if (path === "/sitemap.xml") return await sitemap(request, env);
-
-    const feedMatch = path.match(/^\/feed\/([a-z-]+)\.xml$/);
-    if (feedMatch) {
-      if (!isSource(feedMatch[1])) return notFound(request, env);
-      return await feed(request, env, context, feedMatch[1]);
-    }
-    const sourceMatch = path.match(/^\/source\/([a-z-]+)$/);
-    if (sourceMatch) {
-      if (!isSource(sourceMatch[1])) return notFound(request, env);
-      return await sourcePage(request, env, url, sourceMatch[1]);
-    }
-    const changesMatch = path.match(/^\/e\/([a-z0-9-]+)\/changes$/);
-    if (changesMatch) return await changesPage(request, env, url, changesMatch[1]);
-    const eventMatch = path.match(/^\/e\/([a-z0-9-]+)$/);
-    if (eventMatch) return await detailPage(request, env, url, eventMatch[1]);
     return notFound(request, env);
   } catch (error) {
     console.error("request failed", error);
-    // 错误页不需要状态数据：layout 已不接收 statuses，避免故障时再打两次 D1。
-    return html(
-      layout({
-        title: "暂时不可用",
-        description: "站点暂时不可用。",
-        path,
-        body: `<main class="not-found"><p class="eyebrow">503 / SERVICE PAUSED</p><h1>这条观测线<br>暂时安静。</h1><p>后端没有正常响应。请稍后再试。</p><a class="button-primary" href="/">重新连接</a></main>`,
-        activeNav: "",
-        siteUrl: siteUrl(request, env),
-        noIndex: true,
-      }),
-      503,
-    );
+    return servicePaused(request, env, path);
   }
+}
+
+// 兜底 503：任何未捕获异常都落到这里。错误页不需要状态数据（layout 已不接收 statuses，
+// 避免故障时再打两次 D1），也不能返回 200 或被公开缓存。
+function servicePaused(request, env, path) {
+  return html(
+    layout({
+      title: "暂时不可用",
+      description: "站点暂时不可用。",
+      path,
+      body: `<main class="not-found"><p class="eyebrow">503 / SERVICE PAUSED</p><h1>这条观测线<br>暂时安静。</h1><p>后端没有正常响应。请稍后再试。</p><a class="button-primary" href="/">重新连接</a></main>`,
+      activeNav: "",
+      siteUrl: siteUrl(request, env),
+      noIndex: true,
+    }),
+    503,
+  );
 }
 
 async function notFound(request, env) {

@@ -50,7 +50,7 @@ export function renderFeed({ events, source = "", siteUrl, siteName = SITE_NAME 
   const self = isSourceFeed ? `${base}/feed/${source}.xml` : `${base}/feed.xml`;
   const description = isSourceFeed
     ? `DeepSeek 观测站：${sourceLabel(source)}的公开变化记录。`
-    : "DeepSeek 观测站：DeepSeek 公开页面、文档与模型指纹的可读变化记录。";
+    : "DeepSeek 观测站：DeepSeek 公开页面、文档、手机 App 与模型指纹的可读变化记录。";
   const lastBuild = events.length ? rfc822(events[0].changedTs) : new Date().toUTCString();
   const items = events.map((event) => {
     const url = `${base}/e/${encodeURIComponent(event.slug)}`;

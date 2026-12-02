@@ -125,6 +125,7 @@ test("healthz returns 200 with lastIngestAt when ingest is recent and token is c
   assert.equal(data.error, undefined);
 });
 
+
 test("healthz returns 503 with lastIngestAt when last ingest is older than 15 minutes", async () => {
   const lastIngestTs = Math.floor(Date.now() / 1000) - 16 * 60;
   const response = await call("/healthz", {
@@ -371,7 +372,7 @@ test("status page renders the capture and push panel from meta", async () => {
         dead_letter_count: "1",
         backlog_count: "4",
         source_counts: JSON.stringify({ docs: 100, chat: 20, platform: 5, harness: 2, fingerprint: 1 }),
-        collection_errors: JSON.stringify([{ source: "watchsite", detail: "事件目录不存在：D:/events" }]),
+        collection_errors: JSON.stringify([{ source: "watchsite", detail: "事件目录不存在：/events" }]),
         models_snapshot: JSON.stringify({
           checked_at: checkedAt,
           catalog_available: true,
@@ -400,7 +401,7 @@ test("status page renders the capture and push panel from meta", async () => {
   assert.match(html, /待重试（被拒收）/);
   assert.match(html, /死信（不再重推）/);
   assert.match(html, /积压未推送/);
-  assert.match(html, /事件目录不存在：D:\/events/);
+  assert.match(html, /事件目录不存在：\/events/);
   assert.match(html, /待核实/);
   // 模型目录的「最近检查」卡片已移除：只显示检查时间没有信息量。
   assert.doesNotMatch(html, /pipeline-label">模型目录/);

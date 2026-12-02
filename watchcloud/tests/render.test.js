@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-import { displayEventLevel, displayEventSummary, displayEventTitle, kindLabel, renderAbout, renderDetail, renderEventChanges, renderHome, renderSitemap, renderSource, renderStatus } from "../src/render.js";
+import { SOURCE_ORDER } from "../src/constants.js";
+import { displayEventLevel, displayEventSummary, displayEventTitle, formatRelativeTime, kindLabel, renderAbout, renderDetail, renderEventChanges, renderHome, renderSitemap, renderSource, renderStatus } from "../src/render.js";
 
 const baseStatusArgs = {
   statuses: [],
@@ -18,6 +19,108 @@ const baseStatusArgs = {
 test("kindLabel names DSH release and commit events", () => {
   assert.equal(kindLabel("dsh_release"), "DSH 发版");
   assert.equal(kindLabel("dsh_commit"), "DSH 提交");
+});
+
+test("kindLabel names App release events", () => {
+  assert.equal(kindLabel("app_release"), "App 更新");
+});
+
+test("home hero source count comes from SOURCE_ORDER", () => {
+  const html = renderHome({
+    events: [],
+    total: 0,
+    totalAll: 0,
+    limit: 20,
+    offset: 0,
+    q: "",
+    activeSource: "",
+    activeLevel: "",
+    statuses: [],
+    counts: {},
+    siteUrl: "https://deepseek-watch.pages.dev",
+  });
+  const expected = String(SOURCE_ORDER.length).padStart(2, "0");
+  assert.match(html, new RegExp(expected + "<span>个来源</span>"));
+  assert.doesNotMatch(html, /05<span>个来源/);
+});
+
+test("detail page uses the final compact layout", () => {
+  const event = {
+    id: "detail-final-test",
+    slug: "detail-final-test",
+    source: "docs",
+    kind: "docwatch",
+    level: 2,
+    levelLabel: "值得看",
+    quality: "ok",
+    title: "详情页定稿测试事件",
+    summary: "这是一次用于验证详情页定稿的事件。",
+    impact: "影响说明。",
+    action: "建议说明。",
+    signalCount: 1,
+    changedTs: 1764500000,
+    detectedTs: 1764500000,
+    pageUrl: "https://api-docs.deepseek.com/",
+    archiveUrl: "",
+    evidence: ["证据一"],
+    payload: { what_changed: "正文有更新。", analysis: { tldr_points: ["要点一。"] } },
+  };
+  const html = renderDetail({ event, previous: null, next: null, siteUrl: "https://deepseek-watch.pages.dev", changes: [] });
+  assert.match(html, /class="page-main detail-page detail-final"/);
+  assert.match(html, /class="detail-brief"/);
+});
+
+test("final detail styles keep the new TL;DR card and old body scale", () => {
+  const css = readFileSync(new URL("../public/site.css", import.meta.url), "utf8");
+  assert.match(css, /\.detail-final \.detail-brief \{/);
+  assert.match(css, /\.detail-final \.detail-brief ul\.tldr-list li \{[^}]*font-size: 17px/);
+  assert.match(css, /\.detail-final \.detail-group p \{[^}]*font-size: 14.5px/);
+});
+
+test("App release detail shows platform sources and release notes without a TL;DR", () => {
+  const html = renderDetail({
+    event: {
+      id: "app:android:2.10.0",
+      slug: "app-android-release-2-10-0",
+      source: "app",
+      kind: "app_release",
+      level: 1,
+      levelLabel: "轻微",
+      quality: "unknown",
+      title: "DeepSeek App Android v2.10.0 更新",
+      summary: "应用宝 2026-11-25；小米应用商店 2026-11-26；官方 APK 2026-11-25",
+      impact: "DeepSeek 官方手机 App（Android）发布了 v2.10.0。",
+      action: "打开应用商店查看更新说明。",
+      signalCount: 3,
+      changedTs: 1764075105,
+      detectedTs: 1764075105,
+      pageUrl: "https://sj.qq.com/appdetail/com.deepseek.chat",
+      archiveUrl: "",
+      evidence: [],
+      payload: {
+        platform: "android",
+        version: "2.10.0",
+        released_at: "2026-11-25T12:51:45Z",
+        sources: [
+          { key: "tencent", label: "应用宝", version: "2.10.0", released_at: "2026-11-25", url: "https://sj.qq.com/appdetail/com.deepseek.chat" },
+          { key: "xiaomi", label: "小米应用商店", version: "2.10.0", released_at: "2026-11-26", url: "https://app.mi.com/details?id=com.deepseek.chat" },
+          { key: "apk", label: "官方 APK", version: "", released_at: "2026-11-25T12:51:45Z", url: "https://download.deepseek.com/apk/deepseek.apk" },
+        ],
+        notes: [],
+      },
+    },
+    previous: null,
+    next: null,
+    changes: [],
+    siteUrl: "https://deepseek-watch.pages.dev",
+  });
+  assert.match(html, /手机 App \/ App 更新/);
+  assert.match(html, /Android/);
+  assert.match(html, /应用宝/);
+  assert.match(html, /2026-11-25/);
+  assert.match(html, /官方 APK/);
+  assert.match(html, /平台数/);
+  assert.doesNotMatch(html, /省流 \/ TL;DR/);
 });
 
 test("DSH release detail copies the complete release note without a TL;DR", () => {
@@ -53,7 +156,10 @@ test("DSH release detail copies the complete release note without a TL;DR", () =
             { type: "bullet", text: "修复问题 C" },
           ],
         },
+        desktop_channels: ["stable"],
         signals: ["npm", "github_release", "desktop:stable"],
+        desktop_release_dates: { stable: "2026-11-18T10:15:27Z" },
+        desktop_files: { stable: { url: "https://download.deepseek.com/dsh-desk/bin/win-x64/stable/deepseek-harness-0.2.2-rc.5-win-x64.exe", size: 299594368, sha512: "abc" } },
         backfill: false,
         what_changed: "## 新增功能\n- 新增功能 A\n- 新增功能 B\n## 问题修复\n- 修复问题 C",
       },
@@ -86,10 +192,53 @@ test("DSH release detail copies the complete release note without a TL;DR", () =
   assert.match(html, /新增功能 A/);
   assert.match(html, /新增功能 B/);
   assert.match(html, /修复问题 C/);
+  assert.match(html, /桌面端发布时间 \/ DESKTOP/);
+  assert.match(html, /2026-11-18/);
+  assert.match(html, /下载安装包/);
   assert.match(html, /<h3 class="release-note-heading">新增功能<\/h3>/);
   assert.doesNotMatch(html, /省流 \/ TL;DR/);
   assert.doesNotMatch(html, /变化明细 \/ DETAILS/);
   assert.doesNotMatch(html, /查看全部变化摘要/);
+});
+
+test("DSH commit detail hides the TL;DR but keeps the commit details", () => {
+  const html = renderDetail({
+    event: {
+      id: "dsh:commits:841f76d3c51966375ebed9b25512ebce4ac02079",
+      slug: "dsh-commits-841f76d3c51966375ebed9b25512ebce4ac02079",
+      source: "harness",
+      kind: "dsh_commit",
+      level: 1,
+      levelLabel: "轻微",
+      quality: "unknown",
+      title: "DSH 仓库新增 100 个提交（含 v0.2.3-alpha.3 发版准备）",
+      summary: "841f76d3 Merge pull request #9462 from deepseek-harness/worktree-release-dsh-0.2.3-alpha.3；bb64ccbb release(dsh): 0.2.3-alpha.3；",
+      impact: "DSH 仓库 master 出现新提交，通常说明正在准备下一个版本。",
+      action: "打开 GitHub 查看提交详情。",
+      signalCount: 100,
+      changedTs: 1795866037,
+      detectedTs: 1795869926,
+      pageUrl: "https://github.com/deepseek-ai/deepseek-harness/compare/0daacca...841f76d3",
+      archiveUrl: "",
+      evidence: ["841f76d3 Merge pull request #9462", "bb64ccbb release(dsh): 0.2.3-alpha.3"],
+      payload: {
+        count: 100,
+        commits: [
+          { sha: "841f76d3c51966375ebed9b25512ebce4ac02079", short: "841f76d3", title: "Merge pull request #9462 from deepseek-harness/worktree-release-dsh-0.2.3-alpha.3", updated: "2026-11-28T11:40:37Z", url: "https://github.com/deepseek-ai/deepseek-harness/commit/841f76d3c51966375ebed9b25512ebce4ac02079" },
+          { sha: "bb64ccbbf1961926ea452b0f63447514b8cfa474", short: "bb64ccbb", title: "release(dsh): 0.2.3-alpha.3", updated: "2026-11-28T11:21:12Z", url: "https://github.com/deepseek-ai/deepseek-harness/commit/bb64ccbbf1961926ea452b0f63447514b8cfa474" },
+        ],
+        what_changed: "841f76d3 Merge pull request #9462 from deepseek-harness/worktree-release-dsh-0.2.3-alpha.3；bb64ccbb release(dsh): 0.2.3-alpha.3；",
+      },
+    },
+    previous: null,
+    next: null,
+    changes: [],
+    siteUrl: "https://deepseek-watch.pages.dev",
+  });
+  assert.match(html, /Harness \/ DSH 提交/);
+  assert.match(html, /变化明细 \/ DETAILS/);
+  assert.match(html, /841f76d3/);
+  assert.doesNotMatch(html, /省流 \/ TL;DR/);
 });
 
 test("DSH release without a release note only says it is released", () => {
@@ -139,7 +288,7 @@ test("status history renders 14 cells per source and marks abnormal checks orang
   assert.match(html, /最近 14 次巡检/);
   assert.match(html, /history-cell is-warn/);
   assert.match(html, /history-cell is-ok/);
-  assert.equal((html.match(/history-cell /g) || []).length, 70);
+  assert.equal((html.match(/history-cell /g) || []).length, 14 * SOURCE_ORDER.length);
 });
 
 test("status page and home switch to STALE when pushes stop", () => {
@@ -294,7 +443,7 @@ test("other source pages do not render the model catalog", () => {
 test("about page no longer renders the colophon sidebar", () => {
   const html = renderAbout({ statuses: [], siteUrl: "https://deepseek-watch.pages.dev" });
   assert.doesNotMatch(html, /COLOPHON/);
-  assert.match(html, /这里记录 DeepSeek 文档、网页和模型指纹的变化/);
+  assert.match(html, /这里记录 DeepSeek 文档、网页、手机 App 和模型指纹的变化/);
   assert.match(html, /一个一起看信号的/);
   assert.match(html, /id="qq"/);
 });
@@ -306,6 +455,7 @@ test("layout includes the theme toggle and early theme script", () => {
   assert.match(html, /name="color-scheme"/);
 });
 
+
 test("header shows the public QQ group entry", () => {
   const html = renderAbout({ statuses: [], siteUrl: "https://deepseek-watch.pages.dev" });
   assert.match(html, /class="qq-button"/);
@@ -313,12 +463,11 @@ test("header shows the public QQ group entry", () => {
   assert.match(html, /721260245/);
 });
 
-test("footer shows site version and commit for上线核对", () => {
+test("footer no longer shows site version and commit", () => {
   const html = renderAbout({ statuses: [], siteUrl: "https://deepseek-watch.pages.dev" });
-  assert.match(html, /class="footer-version mono"/);
-  assert.match(html, /v\d+\.\d+\.\d+/);
-  // 部署前由 scripts/gen-version.mjs 写入；本地开发时是 dev，不上 commit
-  assert.match(html, /v0\.\d+\.\d+/);
+  // 线上页面不再标注版本号 / commit，避免每次部署都暴露构建信息。
+  assert.doesNotMatch(html, /footer-version/);
+  assert.doesNotMatch(html, /v\d+\.\d+\.\d+ · [0-9a-f]{7}/);
 });
 
 test("home title contains search-friendly keywords", () => {
@@ -1099,7 +1248,66 @@ test("home cards show quality badges only for partial, repaired and internal", (
   assert.equal((html.match(/quality-badge /g) || []).length, 3);
 });
 
-test("confirmed recheck hides the stale partial quality badge", () => {
+test("home feed groups events by day and shows relative time", () => {
+  const nowTs = Math.floor(Date.parse("2026-11-29T12:00:00+08:00") / 1000);
+  const html = renderHome({
+    events: [
+      eventFixture({ id: "web:a", slug: "web-a", changedTs: nowTs - 2 * 3600 }),
+      eventFixture({ id: "web:b", slug: "web-b", changedTs: nowTs - 26 * 3600 }),
+    ],
+    total: 2,
+    totalAll: 2,
+    limit: 20,
+    offset: 0,
+    q: "",
+    activeSource: "",
+    activeLevel: "",
+    statuses: [],
+    counts: {},
+    siteUrl: "https://deepseek-watch.pages.dev",
+    nowTs,
+  });
+  // 日期分组：今天 / 昨天各自成组，读者不用自己比对日期。
+  assert.match(html, /今天 · 11-29/);
+  assert.match(html, /昨天 · 11-28/);
+  assert.match(html, /2 小时前/);
+  // 旧的序号 + 竖线 + 圆点装饰不再渲染。
+  assert.doesNotMatch(html, /signal-rail/);
+  assert.doesNotMatch(html, /signal-index/);
+});
+
+test("home feed summary reflects the latest update and total", () => {
+  const nowTs = Math.floor(Date.parse("2026-11-29T12:00:00+08:00") / 1000);
+  const html = renderHome({
+    events: [eventFixture({ changedTs: nowTs - 30 * 60 })],
+    total: 1,
+    totalAll: 89,
+    limit: 20,
+    offset: 0,
+    q: "",
+    activeSource: "",
+    activeLevel: "",
+    statuses: [],
+    counts: {},
+    siteUrl: "https://deepseek-watch.pages.dev",
+    recentCount: 12,
+    nowTs,
+  });
+  assert.match(html, /最新更新 30 分钟前/);
+  assert.match(html, /过去 24 小时 12 条/);
+  assert.match(html, /共 89 条记录/);
+});
+
+test("relative time formats minutes, hours and earlier days", () => {
+  const nowTs = Math.floor(Date.parse("2026-11-29T12:00:00+08:00") / 1000);
+  assert.equal(formatRelativeTime(nowTs - 30, nowTs), "刚刚");
+  assert.equal(formatRelativeTime(nowTs - 5 * 60, nowTs), "5 分钟前");
+  assert.equal(formatRelativeTime(nowTs - 3 * 3600, nowTs), "3 小时前");
+  assert.match(formatRelativeTime(nowTs - 30 * 3600, nowTs), /^昨天 \d{2}:\d{2}$/);
+  assert.match(formatRelativeTime(nowTs - 3 * 86400, nowTs), /^11-26 \d{2}:\d{2}$/);
+});
+
+test("confirmed recheck no longer hides the partial quality badge", () => {
   const event = eventFixture({
     quality: "partial",
     payload: {
@@ -1118,7 +1326,65 @@ test("confirmed recheck hides the stale partial quality badge", () => {
     siteUrl: "https://deepseek-watch.pages.dev",
   });
   assert.match(html, /已复核/);
-  assert.doesNotMatch(html, /quality-badge quality-partial/);
+  assert.match(html, /quality-badge quality-partial">待核实/);
+});
+
+test("vague public copy still shows the pending quality badge", () => {
+  const event = eventFixture({
+    quality: "partial",
+    summary: "登录设备管理相关代码有调整，具体可见效果尚待核对。",
+    payload: {
+      quality: "partial",
+      recheck: {
+        state: "done",
+        verdict: "confirmed",
+        basis: "旧复核认为关键文件有截断",
+      },
+    },
+  });
+  const html = renderDetail({
+    event,
+    previous: null,
+    next: null,
+    siteUrl: "https://deepseek-watch.pages.dev",
+  });
+  assert.match(html, /具体可见效果尚待核对/);
+  assert.match(html, /quality-badge quality-partial">待核实/);
+});
+
+test("history rewrite marks the old recheck as expired and asks for re-review", () => {
+  const event = eventFixture({
+    quality: "partial",
+    summary: "登录设备管理相关代码有调整，具体可见效果尚待核对。",
+    payload: {
+      quality: "partial",
+      recheck: {
+        state: "done",
+        verdict: "confirmed",
+        at: "2026-11-25T07:07:46Z",
+        basis: "原复核时关键文件有截断，具体可见效果尚待核对",
+        applied: ["title", "summary", "impact", "action", "quality"],
+      },
+      history_rewrite: {
+        at: "2026-11-30T07:40:00+08:00",
+        task: "deepseek-watch-history-rewrite-20261129",
+        note: "历史正文按新模板重写；以下原复核字段已由新版解读取代",
+        previous_recheck_applied: ["title", "summary", "impact", "action", "quality"],
+      },
+    },
+  });
+  const html = renderDetail({
+    event,
+    previous: null,
+    next: null,
+    siteUrl: "https://deepseek-watch.pages.dev",
+  });
+  assert.match(html, /历史重写·待重新复核/);
+  assert.match(html, /原复核依据/);
+  assert.match(html, /2026-11-30/);
+  assert.match(html, /quality-badge quality-partial">待核实/);
+  // 结论已过期：整页不应再出现任何“已复核”字样，读者只会看到“历史重写·待重新复核”。
+  assert.doesNotMatch(html, /已复核/);
 });
 
 test("legacy display levels are corrected without changing the database value", () => {
@@ -1137,7 +1403,7 @@ test("legacy display levels are corrected without changing the database value", 
   assert.equal(
     displayEventLevel({
       level: 3,
-      quality: "ok",
+      quality: "unknown",
       title: "Chat 网页更新：图片预览与图表显示相关部分有调整",
     }),
     2,
@@ -1146,7 +1412,20 @@ test("legacy display levels are corrected without changing the database value", 
     displayEventLevel({ level: 3, quality: "unknown", title: "本次为内部调整，未发现界面变化" }),
     1,
   );
+  // 第 13 条：quality=ok 是新流水线的显式信任标记，不能再被标题子串改写。
   assert.equal(displayEventLevel({ level: 3, quality: "ok", title: "价格调整" }), 3);
+  assert.equal(
+    displayEventLevel({
+      level: 3,
+      quality: "ok",
+      title: "Chat 网页更新：图片预览与图表显示相关部分有调整",
+    }),
+    3,
+  );
+  assert.equal(
+    displayEventLevel({ level: 3, quality: "ok", title: "平台控制台更新，界面变化无法确认" }),
+    3,
+  );
 });
 
 test("internal adjustment events are relabelled and grouped below the main feed", () => {
@@ -1559,8 +1838,8 @@ test("pure negative TL;DR points are dropped and duplicate detail sentences remo
   assert.doesNotMatch(html, /价格与接口未变/);
   assert.match(html, /停止词补了 512 字节上限/);
   assert.match(html, /使用超过 512 字节停止词的人需要检查/);
-  // action 为空时给可执行的默认建议，不留空。
-  assert.match(html, /打开原始页面核对变化/);
+  // 新模板不再要求模型输出 action，空值时不显示「建议」区块。
+  assert.doesNotMatch(html, /建议 \/ ACTION/);
 });
 
 test("empty blocks are not rendered and quality badges cover contradiction/missing", () => {
@@ -1778,4 +2057,48 @@ test("status detail column wraps long errors instead of ellipsizing them", () =>
   assert.doesNotMatch(block, /text-overflow:\s*ellipsis/);
   assert.doesNotMatch(block, /white-space:\s*nowrap/);
   assert.match(block, /overflow-wrap:\s*anywhere/);
+});
+
+test("version changes move from public copy to the evidence list", () => {
+  const event = {
+    id: "web:chat:version-test",
+    slug: "web-chat-version-test",
+    source: "chat",
+    kind: "page_change",
+    level: 2,
+    levelLabel: "值得看",
+    quality: "ok",
+    title: "Chat 用量明细更新",
+    summary: "本次更新涉及用量明细。版本号从 2.8.0 变成 2.10.0。",
+    impact: "影响说明。",
+    action: "无需操作。",
+    signalCount: 1,
+    changedTs: 1764075105,
+    detectedTs: 1764075105,
+    pageUrl: "https://chat.deepseek.com/",
+    archiveUrl: "",
+    evidence: ["前端版本：589c8931 → 46064d2f", "脚本资源：新增 3 个，移除 3 个"],
+    payload: {
+      frontend: { old_build: { appVersion: "2.8.0" }, new_build: { appVersion: "2.10.0" } },
+      analysis: {
+        headline: "Chat 用量明细更新",
+        tldr: "本次更新涉及用量明细。",
+        tldr_points: ["新增用量明细。", "关于/版本信息里的版本号从 2.8.0 变成 2.10.0。"],
+        visible_changes: ["新增用量明细。", "关于/版本信息中的版本号从 2.8.0 更新为 2.10.0。"],
+        overview: "本次更新涉及用量明细。",
+        sections: [
+          { title: "用量明细", paragraphs: ["新增用量明细。"] },
+          { title: "版本号等无实质变化的部分", paragraphs: ["关于/版本信息中的版本号从 2.8.0 更新为 2.10.0，属于常规版本推进。"] },
+        ],
+        action: "无需操作。",
+      },
+    },
+  };
+  const html = renderDetail({ event, previous: null, next: null, siteUrl: "https://deepseek-watch.pages.dev", changes: [] });
+  const evidenceAt = html.indexOf("EVIDENCE / 证据");
+  const versionAt = html.indexOf("2.8.0");
+  assert.ok(evidenceAt >= 0, "detail should include the evidence section");
+  assert.ok(versionAt > evidenceAt, "version numbers should only appear in evidence, not TL;DR/body");
+  assert.match(html, /应用版本：2\.8\.0 → 2\.10\.0/);
+  assert.doesNotMatch(displayEventSummary(event), /2\.8\.0/);
 });

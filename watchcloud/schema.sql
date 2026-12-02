@@ -1,5 +1,5 @@
 -- DeepSeek 观测站 · Cloudflare D1 schema
--- 只存公开的监控事件与来源状态，不存访问者 IP / User-Agent / Cookie。
+-- 只存公开的监控事件、来源状态与匿名访问汇总，不存访问者 IP / 原始 User-Agent / Cookie。
 
 CREATE TABLE IF NOT EXISTS events (
   id TEXT PRIMARY KEY,

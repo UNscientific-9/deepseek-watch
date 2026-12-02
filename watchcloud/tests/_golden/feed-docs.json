@@ -1,0 +1,9 @@
+{
+  "name": "feed-docs",
+  "path": "/feed/docs.xml",
+  "method": "GET",
+  "status": 200,
+  "contentType": "application/rss+xml; charset=utf-8",
+  "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\">\n  <channel>\n    <title>DeepSeek 观测站 · 官方文档</title>\n    <link>https://deepseek-watch.pages.dev/source/docs</link>\n    <atom:link href=\"https://deepseek-watch.pages.dev/feed/docs.xml\" rel=\"self\" type=\"application/rss+xml\" />\n    <description>DeepSeek 观测站：官方文档的公开变化记录。</description>\n    <language>zh-cn</language>\n    <lastBuildDate>Fri, 20 Nov 2026 02:00:00 GMT</lastBuildDate>\n    <ttl>60</ttl>\n    <docs>https://www.rssboard.org/rss-specification</docs>\n    <generator>DeepSeek Signal</generator>\n    <item>\n      <title>[重要] 价格调整：输出价 13.5 → 15 元 / 百万 tokens</title>\n      <link>https://deepseek-watch.pages.dev/e/golden-docs-pricing</link>\n      <guid isPermaLink=\"false\">golden:docs:pricing</guid>\n      <pubDate>Fri, 20 Nov 2026 02:00:00 GMT</pubDate>\n      <category>官方文档</category>\n      <description>输出价从 13.5 元上调到 15 元 / 百万 tokens。\n\n影响：按量调用成本上升约 11%。\n\n建议：检查预算与调用量，必要时调整模型选择。</description>\n    </item>\n    <item>\n      <title>[轻微] 仅有技术变化：main.js 1,000 → 1,001 字节</title>\n      <link>https://deepseek-watch.pages.dev/e/golden-docs-internal</link>\n      <guid isPermaLink=\"false\">golden:docs:internal</guid>\n      <pubDate>Thu, 19 Nov 2026 20:00:00 GMT</pubDate>\n      <category>官方文档</category>\n      <description>仅检测到技术变化：main.js 1,000 → 1,001 字节；未提取到用户可见文案。</description>\n    </item>\n  </channel>\n</rss>\n",
+  "bodySha256": "d3a6c381ff47bd4bd37aa33e2e42eb65126f6ec306b2252d20372bb4c3fbf45d"
+}
