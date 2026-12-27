@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+env:
+  TZ: Asia/Shanghai
+
 jobs:
   python:
     runs-on: ubuntu-latest
