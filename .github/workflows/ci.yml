@@ -15,6 +15,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: 安装 watchcloud 依赖
+        run: cd watchcloud && npm ci
       - name: 语法检查
         run: python -m compileall -q pipeline deploy tools
       - name: pipeline 测试
