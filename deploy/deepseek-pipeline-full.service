@@ -1,0 +1,74 @@
+[Unit]
+Description=DeepSeek 统一流水线每日全量对账（证据快照 + D26 对账）
+Wants=network-online.target
+After=network-online.target
+# 全量轮一天只触发一次，失败就要等 24 小时（F-02）：失败自动重试 1 次。
+# 限流必须写在 [Unit] 段：1 小时内最多启动 2 次 = 首跑 + 1 次重试，
+# 不会无限叠加（全量轮要跑十几分钟，判读还要花钱）。
+StartLimitIntervalSec=3600
+StartLimitBurst=2
+# 只由 deepseek-pipeline-full.timer 每天 23:00 触发；单次 oneshot，不常驻。
+# 正式切换前不要 enable / start：新流水线还没有接管线上站点与通知。
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/deepseek-pipeline
+# env 含 DEEPSEEK_API_KEY / JUDGE_GATEWAY_BASE_URL / JUDGE_GATEWAY_JUDGE_GROUP / INGEST_TOKEN 等，
+# 600 root，不进仓库；前面的 - 表示文件缺失也不阻止启动，由代码按「跳过」处理。
+EnvironmentFile=-/opt/deepseek-pipeline/env
+# 代码在 /opt/deepseek-pipeline/pipeline；从 /opt/deepseek-pipeline 起才能 import pipeline。
+Environment=PYTHONPATH=/opt/deepseek-pipeline
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TZ=Asia/Shanghai
+# 运行数据（SQLite / 按来源的证据快照）与代码分开，绝不写回代码目录。
+Environment=PIPELINE_DATA_DIR=/var/lib/deepseek-pipeline
+# 每日全量轮的抓取预算（秒，与 pipeline/config.py 的默认值一致）；
+# 必须小于下面的 TimeoutStartSec，留出发布 / 通知的余量。
+Environment=PIPELINE_FULL_BUDGET=1800
+# 2026-12-10 判读拆到 deepseek-judge.service：全量轮同样不带判读，否则它持 run.lock
+# 内联判读、判读服务持 judge.lock，两把锁互不排斥 —— 同一时刻两个进程会判同一条事件，
+# 重复付费，后写的结论覆盖先写的。
+ExecStart=/usr/bin/python3 -m pipeline.run --full --no-judge
+# 失败 2 分钟后再跑一次：给锁冲突、瞬时网络失败一点缓冲，又不至于拖到第二天。
+# Type=oneshot 也支持 Restart=on-failure（已在本机 systemd 255 上实测会重跑）。
+Restart=on-failure
+RestartSec=120
+# 1800s 抓取预算 + 发布 / 通知 + 600s 等锁（F-03），判读已拆出去不占这里。
+# 到点由代码主动收手，不靠 SIGTERM 截断（截断会让整轮结果没落盘）。
+TimeoutStartSec=3600
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+# 运行数据目录由 systemd 创建（root:root 0750），证据按来源分目录存放。
+StateDirectory=deepseek-pipeline
+StateDirectoryMode=0750
+
+# 沙箱：root 运行（要读旧系统 /var/lib/private 下的只读证据），系统只读 + 只放行运行数据目录。
+ProtectSystem=strict
+ReadWritePaths=/var/lib/deepseek-pipeline
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=yes
+# 只保留读旧系统私有目录所需的 capability：bundle-vault 在 /var/lib/private 下，
+# 属主是 webwatch 的 DynamicUser，root 不带 DAC 覆盖会读不到；其余 capability 全部丢弃。
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+# 只做出站 HTTPS 和本机 JudgeGateway（127.0.0.1:3425）；不监听任何端口。
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# 2026-12-08 实测全量轮峰值 259 MB（cgroup memory.peak，含页缓存）、常驻 187 MB。
+# 512M 软上限：超过先限速回收，不影响正确性；1G 硬上限：真泄漏时只杀这一个 unit，
+# 不会把同机的 QQ 机器人 / 签到浏览器一起拖死（整机只有 1775 MB）。
+MemoryHigh=512M
+MemoryMax=1G
+TasksMax=64

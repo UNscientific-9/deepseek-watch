@@ -1,0 +1,15 @@
+[Unit]
+Description=每天 07:00 发送 DeepSeek 观测站日报邮件
+
+[Timer]
+# 服务器本地时区是 Asia/Shanghai，07:00 即北京时间；与 23:00 全量轮、5 分钟轻量轮错开。
+OnCalendar=*-*-* 07:00:00
+# 准点发信，不做随机延迟；1 分钟精度足够。
+RandomizedDelaySec=0
+AccuracySec=1m
+# 关机错过后开机补发一次，避免整天没有日报。
+Persistent=true
+Unit=deepseek-pipeline-daily.service
+
+[Install]
+WantedBy=timers.target

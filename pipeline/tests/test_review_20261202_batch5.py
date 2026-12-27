@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,28 +21,26 @@ class BaselineStructureTests(CompareTestBase):
     def _write(self, payload) -> Path:
         path = self.data_dir / "baseline" / "docs.pages.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
-        path.write_text(text, encoding="utf-8")
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         return path
 
-    def test_objects_not_dict_is_broken(self) -> None:
-        self._write({"task_id": "docs.pages", "objects": ["坏"], "meta": {}})
-        baseline = compare.Baseline("docs.pages", self.data_dir).load()
-        self.assertTrue(baseline.broken)
-
-    def test_meta_not_dict_is_broken(self) -> None:
-        self._write({"task_id": "docs.pages", "objects": {}, "meta": []})
-        baseline = compare.Baseline("docs.pages", self.data_dir).load()
-        self.assertTrue(baseline.broken)
-
-    def test_root_not_dict_is_broken(self) -> None:
-        self._write([1, 2, 3])
-        baseline = compare.Baseline("docs.pages", self.data_dir).load()
-        self.assertTrue(baseline.broken, "根节点不是对象时不能静默当首次运行")
+    def test_broken_baseline_shapes_are_broken(self) -> None:
+        """结构不对不能静默当首次运行：objects / meta / 根节点都不是期望的类型。"""
+        for name, payload, note in (
+                ("test_objects_not_dict_is_broken",
+                 {"task_id": "docs.pages", "objects": ["坏"], "meta": {}}, ""),
+                ("test_meta_not_dict_is_broken",
+                 {"task_id": "docs.pages", "objects": {}, "meta": []}, ""),
+                ("test_root_not_dict_is_broken", [1, 2, 3],
+                 "根节点不是对象时不能静默当首次运行")):
+            with self.subTest(name=name):
+                self._write(payload)
+                baseline = compare.Baseline("docs.pages", self.data_dir).load()
+                self.assertTrue(baseline.broken, note)
 
     def test_valid_baseline_loads(self) -> None:
-        self._write({"task_id": "docs.pages",
-                     "objects": {"k": {"sha": "1"}}, "meta": {"m": 1}})
+        self._write({"task_id": "docs.pages", "objects": {"k": {"sha": "1"}},
+                     "meta": {"m": 1}})
         baseline = compare.Baseline("docs.pages", self.data_dir).load()
         self.assertFalse(baseline.broken)
         self.assertEqual(baseline.get("k"), {"sha": "1"})
@@ -53,8 +50,7 @@ class BaselineStructureTests(CompareTestBase):
         path = self._write({"task_id": "docs.pages", "objects": "坏", "meta": {}})
         before = path.read_text(encoding="utf-8")
 
-        outcome = compare.compare_task(
-            self.conn, self.docs_task(), data_dir=self.data_dir)
+        outcome = compare.compare_task(self.conn, self.docs_task(), data_dir=self.data_dir)
 
         self.assertFalse(outcome.complete)
         self.assertEqual(outcome.count(compare.STATUS_PARSE_FAILED), 1)
@@ -63,17 +59,7 @@ class BaselineStructureTests(CompareTestBase):
                          "损坏的基线不能被当成首次运行覆盖掉")
 
 
-class CycleRetentionTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.dir = Path.cwd() / ".tmp" / "pipeline-compare-tests" / self._testMethodName
-        shutil.rmtree(self.dir, ignore_errors=True)
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self.conn = store.open_db(self.dir / "t.sqlite3")
-
-    def tearDown(self) -> None:
-        self.conn.close()
-        shutil.rmtree(self.dir, ignore_errors=True)
-
+class CycleRetentionTests(CompareTestBase):
     def _insert(self, cycle_at: str) -> None:
         store.record_cycle(
             self.conn, cycle_at=cycle_at, source="docs", checked=1,

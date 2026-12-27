@@ -1,0 +1,14 @@
+[Unit]
+Description=每天 23:00 调度 DeepSeek 统一流水线全量对账（证据快照 + D26 对账）
+
+[Timer]
+# 服务器本地时区是 Asia/Shanghai，23:00 即北京时间；与线上四个 5 分钟 timer 错开。
+OnCalendar=*-*-* 23:00:00
+# 全量同样要求准点：不再随机延迟，1 秒精度。
+RandomizedDelaySec=0
+AccuracySec=1s
+Persistent=true
+Unit=deepseek-pipeline-full.service
+
+[Install]
+WantedBy=timers.target

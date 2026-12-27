@@ -15,15 +15,24 @@ from __future__ import annotations
 import http.client
 import json
 import os
-import ssl
-import urllib.parse
+import time
 
 from . import config
 from .fetch import (
-    FetchError, _PinnedHTTPSConnection, _SSL_CONTEXT, _resolve_public, sanitize_text,
+    _resolve_public,
+    budget_remaining,
+    pinned_request,
+    release_connection,
+    sanitize_text,
 )
 
 TIMEOUT = config.API_TIMEOUT
+
+# API 响应都是小 JSON（余额 / 模型目录 / 指纹）。这里必须和 fetch 一样有上限：
+# 没有上限时，一个异常巨大的 200 正文会在 json 解析前就把内存打满。
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+_READ_CHUNK = 64 * 1024
+_CLOCK_SLOP = max(0.0, time.get_clock_info("monotonic").resolution)
 
 
 class ApiMissingKey(Exception):
@@ -44,6 +53,41 @@ def api_key(key_env: str | None = None) -> str:
     return (os.environ.get(key_env or config.API_KEY_ENV) or "").strip()
 
 
+def _budget_window(path: str) -> tuple[float, float]:
+    left = budget_remaining(path, slop=_CLOCK_SLOP)
+    if left is None:
+        return 0.0, 0.0
+    return left, time.monotonic() + left
+
+
+def _read_limited(response: http.client.HTTPResponse, path: str,
+                  deadline: float) -> bytes:
+    """按块读响应体；声明 / 实际大小超上限或总读取超时都算失败。
+
+    socket timeout 只约束单次 recv：服务端可以每次都在超时前吐一点，把一次
+    请求无限拖长。这里再设一个总截止时间，并用 64KB 分块避免一次分配整个正文。
+    """
+    declared_raw = response.getheader("Content-Length")
+    if declared_raw:
+        try:
+            declared = int(declared_raw)
+        except ValueError:
+            declared = 0
+        if declared > MAX_RESPONSE_BYTES:
+            raise ApiError(path, f"响应超过 {MAX_RESPONSE_BYTES} 字节")
+    chunks = bytearray()
+    while True:
+        if time.monotonic() >= deadline:
+            _budget_window(path)
+            raise ApiError(path, "读取响应超时")
+        chunk = response.read(_READ_CHUNK)
+        if not chunk:
+            return bytes(chunks)
+        chunks.extend(chunk)
+        if len(chunks) > MAX_RESPONSE_BYTES:
+            raise ApiError(path, f"响应超过 {MAX_RESPONSE_BYTES} 字节")
+
+
 def request(
     path: str,
     *,
@@ -57,9 +101,10 @@ def request(
     if not key:
         raise ApiMissingKey(f"环境变量 {key_env or config.API_KEY_ENV} 未配置")
 
+    _, deadline = _budget_window(path)
     host = config.API_HOST
     ips = _resolve_public(host)
-    url = f"https://{host}{path}"
+    request_timeout = timeout or TIMEOUT
     body = json.dumps(payload).encode() if payload is not None else None
     headers = {
         "Authorization": f"Bearer {key}",
@@ -70,26 +115,26 @@ def request(
     if body is not None:
         headers["Content-Type"] = "application/json"
 
-    last_error: Exception | None = None
-    response: http.client.HTTPResponse | None = None
-    for ip in ips:
-        conn = _PinnedHTTPSConnection(host, ip, timeout or TIMEOUT, _SSL_CONTEXT)
-        try:
-            conn.request(method, path, body=body, headers=headers)
-            response = conn.getresponse()
-            break
-        except (OSError, http.client.HTTPException, UnicodeError) as exc:
-            last_error = exc
-            try:
-                conn.close()
-            except Exception:  # noqa: BLE001
-                pass
+    def attempt_timeout() -> float:
+        left, _ = _budget_window(path)
+        return min(request_timeout, left) if left else request_timeout
+
+    response, last_error, conn = pinned_request(
+        host, ips, method, path, body=body, headers=headers,
+        timeout=attempt_timeout, deadline=deadline)
     if response is None:
+        _budget_window(path)
         raise ApiError(path, f"连接失败：{type(last_error).__name__}")
+    read_deadline = time.monotonic() + request_timeout
+    deadline = min(deadline, read_deadline) if deadline else read_deadline
     try:
-        raw = response.read()
+        raw = _read_limited(response, path, deadline)
     except (OSError, http.client.HTTPException) as exc:
+        _budget_window(path)
         raise ApiError(path, f"读取响应失败：{type(exc).__name__}") from exc
+    finally:
+        # 请求带凭据，连接绝不能回池。
+        release_connection(conn, response, reuse=False)
     if response.status != 200:
         raise ApiError(path, f"HTTP {response.status} {response.reason or ''}".strip(),
                        status=response.status)

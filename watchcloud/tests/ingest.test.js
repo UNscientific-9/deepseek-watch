@@ -3,8 +3,16 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
+import { onRequest } from "../src/app.js";
 import { handleIngest } from "../src/ingest.js";
-import { listEvents } from "../src/db.js";
+import { getAdjacentEvents, getEventBySlug, getRssDaily, getStatusHistory, listEvents } from "../src/db.js";
+import { renderFeed } from "../src/rss.js";
+
+// 每个 SQLite 用例都要建一份 schema；文件只在测试启动时读一次。
+const SCHEMA_SQL = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
+
+// 绝大多数用例共用同一套 env，只有鉴权用例需要自定义 token。
+const env = (DB) => ({ INGEST_TOKEN: "test-token", DB });
 
 const baseEvent = {
   id: "docwatch:491",
@@ -101,7 +109,7 @@ async function quiet(callback) {
 // D1 的 batch 是单事务，这里用 BEGIN/COMMIT 模拟；failBatchAt 用于模拟第 N 批失败。
 function sqliteDb({ failBatchAt = 0 } = {}) {
   const database = new DatabaseSync(":memory:");
-  database.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
+  database.exec(SCHEMA_SQL);
   const batches = [];
   return {
     database,
@@ -140,6 +148,47 @@ function sqliteDb({ failBatchAt = 0 } = {}) {
   };
 }
 
+test("RSS 和对比页保留旧事件的技术标题与发版说明，只有详情页取证据", async (t) => {
+  const { database, DB } = sqliteDb();
+  t.after(() => database.close());
+  const payload = {
+    frontend: { changed_files: [{ name: "app.js" }] },
+    release_note: { blocks: [{ type: "bullet", text: "更新说明" }] },
+  };
+  database.prepare(`INSERT INTO events
+    (id, slug, source, kind, level, title, quality, changed_ts, detected_ts, updated_ts, payload_json, evidence_json)
+    VALUES ('a', 'slug-a', 'harness', 'dsh_release', 1, '标题', 'internal', 1, 1, 1, ?, ?)`
+  ).run(JSON.stringify(payload), JSON.stringify(["证据"]));
+  const full = await getEventBySlug(DB, "slug-a");
+  const compare = await getEventBySlug(DB, "slug-a", { includeEvidence: false });
+  const { items } = await listEvents(DB, { includePayload: true });
+  assert.deepEqual(full.evidence, ["证据"]);
+  assert.deepEqual(compare, { ...full, evidence: [] });
+  assert.deepEqual(items, [compare]);
+  const feed = (events) => renderFeed({ events, siteUrl: "https://example.com" });
+  assert.equal(feed(items), feed([full]));
+  assert.match(feed(items), /app\.js/);
+  assert.match(feed(items), /更新说明/);
+});
+
+test("状态页每来源只取最近 14 次，RSS 按日期边界读取稀疏记录", async (t) => {
+  const { database, DB } = sqliteDb();
+  t.after(() => database.close());
+  const insert = database.prepare("INSERT INTO status_history VALUES (?, 'ok', ?, '', 1)");
+  for (const source of ["docs", "chat"]) {
+    for (let i = 1; i <= 30; i++) insert.run(source, i);
+  }
+  const history = await getStatusHistory(DB);
+  for (const source of ["docs", "chat"]) {
+    assert.deepEqual(history[source].map((row) => row.checkedTs), Array.from({ length: 14 }, (_, i) => 30 - i));
+  }
+  for (const day of ["2026-11-27", "2026-11-28", "2026-12-04", "2026-12-05"]) {
+    database.prepare("INSERT INTO rss_daily VALUES (?, 'all', 3, 1)").run(day);
+  }
+  const rows = await getRssDaily(DB, "2026-11-28", "2026-12-04");
+  assert.deepEqual(rows.map((row) => row.day), ["2026-12-04", "2026-11-28"]);
+});
+
 function eventRows(db) {
   return db.statements.filter(
     (item) =>
@@ -157,7 +206,7 @@ test("keeps valid events when one event is invalid", async () => {
       statuses: [],
       meta: {},
     }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const data = await response.json();
@@ -173,7 +222,7 @@ test("keeps valid events when one event is invalid", async () => {
 test("still rejects a malformed request body", async () => {
   const response = await handleIngest(
     request({ events: "not-an-array" }),
-    { INGEST_TOKEN: "test-token", DB: fakeDb().DB },
+    env(fakeDb().DB),
   );
   assert.equal(response.status, 400);
 });
@@ -187,7 +236,7 @@ test("counts text length in Unicode code points and truncates display fields", a
       statuses: [],
       meta: {},
     }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const data = await response.json();
@@ -207,7 +256,7 @@ test("accepts payload counted in code points instead of UTF-16 units", async () 
       statuses: [],
       meta: {},
     }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const data = await response.json();
@@ -226,7 +275,7 @@ test("renames duplicate slugs inside one batch", async () => {
       statuses: [],
       meta: {},
     }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const data = await response.json();
@@ -261,7 +310,7 @@ test("stores the models snapshot in D1 meta", async () => {
   };
   const response = await handleIngest(
     request({ events: [], statuses: [], meta: { models_snapshot: snapshot } }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const data = await response.json();
@@ -286,7 +335,7 @@ test("ignores an invalid models snapshot without rejecting events", async () => 
       statuses: [],
       meta: { models_snapshot: "not-an-object" },
     }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const data = await response.json();
@@ -316,11 +365,11 @@ test("persists push-side capture meta into D1 meta", async () => {
         dead_letter_count: 1,
         backlog_count: 3,
         source_counts: { docs: 100, chat: 20, platform: 5, harness: 2, fingerprint: 1, bogus: 9 },
-        collection_errors: [{ source: "watchsite", detail: "事件目录不存在：/events" }],
+        collection_errors: [{ source: "watchsite", detail: "事件目录不存在：D:/events" }],
         quality_counts: { ok: 90, partial: 12, unknown: 26, bogus: 3 },
       },
     }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const data = await response.json();
@@ -336,7 +385,7 @@ test("persists push-side capture meta into D1 meta", async () => {
   const sourceCounts = JSON.parse(metaRow(db, "source_counts").args[0]);
   assert.deepEqual(sourceCounts, { docs: 100, chat: 20, platform: 5, harness: 2, fingerprint: 1 });
   const errors = JSON.parse(metaRow(db, "collection_errors").args[0]);
-  assert.deepEqual(errors, [{ source: "watchsite", detail: "事件目录不存在：/events" }]);
+  assert.deepEqual(errors, [{ source: "watchsite", detail: "事件目录不存在：D:/events" }]);
   const qualityCounts = JSON.parse(metaRow(db, "quality_counts").args[0]);
   assert.deepEqual(qualityCounts, { ok: 90, partial: 12, unknown: 26 });
 });
@@ -349,7 +398,7 @@ test("limits each push-side meta value and trims long collection error lists", a
   }));
   const response = await handleIngest(
     request({ events: [], statuses: [], meta: { collection_errors: errors } }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const stored = metaRow(db, "collection_errors").args[0];
@@ -379,7 +428,7 @@ test("malformed push-side meta is ignored without rejecting the batch", async ()
         quality_counts: 42,
       },
     }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const data = await response.json();
@@ -419,7 +468,7 @@ test("push-side meta lands in the real meta table as text", async () => {
         quality_counts: { ok: 10, unknown: 2 },
       },
     }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const rows = db.database
@@ -441,7 +490,7 @@ test("keeps trying suffixes when the database also has a slug", async () => {
   const db = fakeDb({ "docwatch-491": "existing-event" });
   const response = await handleIngest(
     request({ events: [baseEvent], statuses: [], meta: {} }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const data = await response.json();
@@ -471,7 +520,7 @@ test("retries the next suffix when two candidate slugs collide", async () => {
   });
   const response = await handleIngest(
     request({ events: [baseEvent], statuses: [], meta: {} }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const data = await response.json();
@@ -491,7 +540,7 @@ test("falls back to a fixed suffix when all 20 candidates are taken", async () =
   const db = fakeDb(existing);
   const response = await handleIngest(
     request({ events: [baseEvent], statuses: [], meta: {} }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   // 20 个候选全冲突时返回固定后缀，由数据库唯一约束做最后兜底。
@@ -507,7 +556,7 @@ test("resolves all slugs with one bulk query instead of serial point lookups", a
   const db = fakeDb();
   const response = await handleIngest(
     request({ events, statuses: [], meta: {} }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const data = await response.json();
@@ -555,7 +604,7 @@ test("writes changes_detail into event_changes after deleting the old rows", asy
       statuses: [],
       meta: {},
     }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const data = await response.json();
@@ -615,7 +664,7 @@ test("re-pushing the same event does not accumulate change rows", async () => {
     meta: {},
   };
   for (let round = 0; round < 2; round += 1) {
-    const response = await handleIngest(request(body), { INGEST_TOKEN: "test-token", DB: db.DB });
+    const response = await handleIngest(request(body), env(db.DB));
     assert.equal(response.status, 200);
   }
   // 每次推送都是「先删后插」：两轮各 1 条 DELETE、各 1 条 INSERT，不会叠加成 2 条。
@@ -640,7 +689,7 @@ test("does not treat string false / 0 / no as true in change flags", async () =>
       statuses: [],
       meta: {},
     }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const flags = changeInserts(db).map((item) => [item.args[4], item.args[5], item.args[6]]);
@@ -662,7 +711,7 @@ test("an old changed_ts cannot overwrite newer event_changes (SQLite)", async ()
   };
   let response = await handleIngest(
     request({ events: [newer], statuses: [], meta: {} }),
-    { INGEST_TOKEN: "test-token", DB: sqlite.DB },
+    env(sqlite.DB),
   );
   assert.equal(response.status, 200);
 
@@ -678,7 +727,7 @@ test("an old changed_ts cannot overwrite newer event_changes (SQLite)", async ()
       statuses: [],
       meta: {},
     }),
-    { INGEST_TOKEN: "test-token", DB: sqlite.DB },
+    env(sqlite.DB),
   );
   assert.equal(response.status, 200);
 
@@ -703,15 +752,9 @@ test("a same-version re-push still refreshes event_changes (SQLite)", async () =
     statuses: [],
     meta: {},
   });
-  let response = await handleIngest(request(body("https://example.com/a", "＋a")), {
-    INGEST_TOKEN: "test-token",
-    DB: sqlite.DB,
-  });
+  let response = await handleIngest(request(body("https://example.com/a", "＋a")), env(sqlite.DB));
   assert.equal(response.status, 200);
-  response = await handleIngest(request(body("https://example.com/b", "＋b")), {
-    INGEST_TOKEN: "test-token",
-    DB: sqlite.DB,
-  });
+  response = await handleIngest(request(body("https://example.com/b", "＋b")), env(sqlite.DB));
   assert.equal(response.status, 200);
   const changes = sqlite.database
     .prepare("SELECT page, diff FROM event_changes WHERE event_id = ? ORDER BY idx")
@@ -734,10 +777,7 @@ test("event groups never span a 50-statement batch boundary", async () => {
   }));
   const db = fakeDb({}, { failBatchAt: 2 });
   const response = await quiet(() =>
-    handleIngest(request({ events, statuses: [], meta: {} }), {
-      INGEST_TOKEN: "test-token",
-      DB: db.DB,
-    }),
+    handleIngest(request({ events, statuses: [], meta: {} }), env(db.DB)),
   );
   assert.equal(response.status, 500);
   assert.equal(db.batches.length, 2, "第二批失败后不应再提交状态 / meta 批次");
@@ -771,10 +811,7 @@ test("a failed second batch leaves complete event groups only (SQLite)", async (
     })),
   }));
   const response = await quiet(() =>
-    handleIngest(request({ events, statuses: [], meta: {} }), {
-      INGEST_TOKEN: "test-token",
-      DB: sqlite.DB,
-    }),
+    handleIngest(request({ events, statuses: [], meta: {} }), env(sqlite.DB)),
   );
   assert.equal(response.status, 500);
   const rows = sqlite.database.prepare("SELECT id FROM events ORDER BY id").all();
@@ -809,7 +846,7 @@ test("truncates an oversized diff to 20,000 code points with a marker", async ()
       statuses: [],
       meta: {},
     }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const diff = changeInserts(db)[0].args[10];
@@ -850,7 +887,7 @@ test("rejects a request that would exceed the total statement budget", async () 
   }));
   const response = await handleIngest(
     request({ events, statuses: [], meta: {} }),
-    { INGEST_TOKEN: "test-token", DB: db },
+    env(db),
   );
   assert.equal(response.status, 400);
   const data = await response.json();
@@ -863,7 +900,7 @@ test("rejects future changed_ts and keeps slug stable on conflict", async () => 
   const db = fakeDb();
   let response = await handleIngest(
     request({ events: [{ ...baseEvent, changed_ts: future }], statuses: [], meta: {} }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const rejected = await response.json();
@@ -873,7 +910,7 @@ test("rejects future changed_ts and keeps slug stable on conflict", async () => 
   const db2 = fakeDb();
   response = await handleIngest(
     request({ events: [baseEvent], statuses: [], meta: {} }),
-    { INGEST_TOKEN: "test-token", DB: db2.DB },
+    env(db2.DB),
   );
   assert.equal(response.status, 200);
   const row = eventRows(db2)[0];
@@ -885,7 +922,7 @@ test("ignores a non-array changes_detail and drops invalid groups", async () => 
   const db = fakeDb();
   let response = await handleIngest(
     request({ events: [{ ...baseEvent, changes_detail: "not-an-array" }], statuses: [], meta: {} }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   // 字段缺失 / 非法：不动已有明细（没有 DELETE）。
@@ -903,7 +940,7 @@ test("ignores a non-array changes_detail and drops invalid groups", async () => 
       statuses: [],
       meta: {},
     }),
-    { INGEST_TOKEN: "test-token", DB: db2.DB },
+    env(db2.DB),
   );
   assert.equal(response.status, 200);
   assert.equal(changeDeletes(db2).length, 1);
@@ -927,7 +964,7 @@ test("rejects missing or wrong bearer token", async () => {
   for (const token of [null, "wrong-token"]) {
     const response = await handleIngest(
       rawRequest(JSON.stringify({ events: [] }), { token }),
-      { INGEST_TOKEN: "test-token", DB: fakeDb().DB },
+      env(fakeDb().DB),
     );
     assert.equal(response.status, 401);
     const data = await response.json();
@@ -943,10 +980,48 @@ test("rejects an unconfigured server token instead of allowing writes", async ()
   assert.equal(response.status, 401);
 });
 
+test("trims whitespace on both configured and provided ingest tokens", async () => {
+  const requestWithSpaces = new Request("https://deepseek-watch.pages.dev/internal/ingest", {
+    method: "POST",
+    headers: {
+      authorization: "Bearer   test-token   ",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ events: [] }),
+  });
+  const response = await handleIngest(requestWithSpaces, {
+    INGEST_TOKEN: "  test-token  ",
+    DB: fakeDb().DB,
+  });
+  assert.equal(response.status, 200);
+});
+
+test("rejects blank configured or provided ingest tokens", async () => {
+  const blankConfigured = await handleIngest(
+    rawRequest(JSON.stringify({ events: [] }), { token: "test-token" }),
+    { INGEST_TOKEN: "   ", DB: fakeDb().DB },
+  );
+  assert.equal(blankConfigured.status, 401);
+
+  const blankProvided = new Request("https://deepseek-watch.pages.dev/internal/ingest", {
+    method: "POST",
+    headers: {
+      authorization: "Bearer    ",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ events: [] }),
+  });
+  const blankProvidedResponse = await handleIngest(blankProvided, {
+    INGEST_TOKEN: "test-token",
+    DB: fakeDb().DB,
+  });
+  assert.equal(blankProvidedResponse.status, 401);
+});
+
 test("rejects non-JSON content types", async () => {
   const response = await handleIngest(
     rawRequest(JSON.stringify({ events: [] }), { contentType: "text/plain" }),
-    { INGEST_TOKEN: "test-token", DB: fakeDb().DB },
+    env(fakeDb().DB),
   );
   assert.equal(response.status, 415);
 });
@@ -954,7 +1029,7 @@ test("rejects non-JSON content types", async () => {
 test("rejects a body over 4 MB before parsing", async () => {
   const response = await handleIngest(
     rawRequest("x".repeat(4_000_001)),
-    { INGEST_TOKEN: "test-token", DB: fakeDb().DB },
+    env(fakeDb().DB),
   );
   assert.equal(response.status, 413);
   const data = await response.json();
@@ -965,7 +1040,7 @@ test("re-ingest preserves the first detected_ts instead of overwriting it", asyn
   const db = fakeDb();
   const response = await handleIngest(
     request({ events: [baseEvent], statuses: [], meta: {} }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const sql = eventRows(db)[0].sql;
@@ -985,7 +1060,7 @@ test("rejects more than 100 events per request", async () => {
   }));
   const response = await handleIngest(
     request({ events, statuses: [], meta: {} }),
-    { INGEST_TOKEN: "test-token", DB: fakeDb().DB },
+    env(fakeDb().DB),
   );
   assert.equal(response.status, 400);
   const data = await response.json();
@@ -1004,7 +1079,7 @@ test("stores whitelisted quality in the events column and defaults old events to
       statuses: [],
       meta: {},
     }),
-    { INGEST_TOKEN: "test-token", DB: db.DB },
+    env(db.DB),
   );
   assert.equal(response.status, 200);
   const data = await response.json();
@@ -1058,7 +1133,7 @@ test("legacy display level is corrected in filters without changing stored level
   ];
   const response = await handleIngest(
     request({ events, statuses: [], meta: {} }),
-    { INGEST_TOKEN: "test-token", DB: sqlite.DB },
+    env(sqlite.DB),
   );
   assert.equal(response.status, 200);
 
@@ -1073,4 +1148,110 @@ test("legacy display level is corrected in filters without changing stored level
     .prepare("SELECT level FROM events WHERE id = ?")
     .get("web:harness:old");
   assert.equal(stored.level, 3, "展示级别不能改写数据库里的历史 level");
+});
+
+test("adjacent navigation orders same-second ties, handles edges, and ignores malformed neighbor JSON (SQLite)", async (t) => {
+  const { database, DB } = sqliteDb();
+  t.after(() => database.close());
+  const cases = [
+    ["older", "较早", 9, "{}", "[]", null, ["bad-neighbor", "坏 JSON 邻居"]],
+    ["bad-neighbor", "坏 JSON 邻居", 10, "{broken", "[", ["older", "较早"], ["good", "当前正常事件"]],
+    ["good", "当前正常事件", 10, JSON.stringify({ changes: [] }), "[]", ["bad-neighbor", "坏 JSON 邻居"], ["newer", "同秒较新"]],
+    ["newer", "同秒较新", 10, "{}", "[]", ["good", "当前正常事件"], null],
+  ];
+  const insert = database.prepare(`INSERT INTO events
+    (id, slug, source, title, changed_ts, detected_ts, updated_ts, payload_json, evidence_json)
+    VALUES (?, ?, 'docs', ?, ?, ?, ?, ?, ?)`);
+  for (const [id, title, changedTs, payload, evidence] of cases) {
+    insert.run(id, id, title, changedTs, changedTs, changedTs, payload, evidence);
+  }
+  const link = (pair) => pair && { slug: pair[0], title: pair[1] };
+  for (const [id, , changedTs, , , previous, next] of cases) {
+    assert.deepEqual(structuredClone(await getAdjacentEvents(DB, { id, changedTs })), { previous: link(previous), next: link(next) });
+  }
+  const request = new Request("https://deepseek-watch.pages.dev/e/good", { headers: { "cf-connecting-ip": `adjacent-test-${process.pid}` } });
+  const response = await onRequest({ request, env: { ...env(DB), EDGE_CACHE_SECONDS: "0" }, waitUntil() {} });
+  assert.equal(response.status, 200);
+  const html = await response.text();
+  for (const snippet of ["当前正常事件", '<a class="prev" href="/e/bad-neighbor">', "<strong>坏 JSON 邻居</strong>", '<a class="next" href="/e/newer">', "<strong>同秒较新</strong>"]) {
+    assert.ok(html.includes(snippet), snippet);
+  }
+});
+
+test("same-request duplicate source_status keeps the last write for snapshot and history (SQLite)", async () => {
+  const db = sqliteDb();
+  const checkedTs = 1763047866;
+  const response = await handleIngest(
+    request({
+      events: [],
+      statuses: [
+        { source: "docs", label: "官方文档", last_checked_ts: checkedTs, status: "warn", detail: "先写" },
+        { source: "docs", label: "官方文档", last_checked_ts: checkedTs, status: "ok", detail: "后写" },
+      ],
+      meta: {},
+    }),
+    env(db.DB),
+  );
+  assert.equal(response.status, 200);
+  const snapshot = db.database
+    .prepare("SELECT status, detail FROM source_status WHERE source = ?")
+    .get("docs");
+  assert.equal(snapshot.status, "ok");
+  assert.equal(snapshot.detail, "后写");
+  const history = db.database
+    .prepare("SELECT status, detail FROM status_history WHERE source = ? AND checked_ts = ?")
+    .all("docs", checkedTs);
+  assert.equal(history.length, 1);
+  assert.equal(history[0].status, "ok");
+  assert.equal(history[0].detail, "后写");
+});
+
+test("late status reports fill history without rolling back the latest check (SQLite)", async () => {
+  const db = sqliteDb();
+  const send = async (checks) => {
+    const statuses = checks.map(([last_checked_ts, status]) => ({ source: "docs", last_checked_ts, status }));
+    const response = await handleIngest(request({ events: [], statuses }), env(db.DB));
+    assert.equal(response.status, 200);
+  };
+  const latest = db.database.prepare("SELECT status FROM source_status WHERE source = 'docs'");
+  await send([[103, "error"], [102, "ok"]]);
+  assert.equal(latest.get().status, "error");
+  await send([[101, "ok"], [null, "unknown"]]);
+  assert.equal(latest.get().status, "error");
+  await send([[103, "warn"]]);
+  assert.equal(latest.get().status, "warn");
+  const history = db.database.prepare("SELECT status FROM status_history ORDER BY checked_ts").all();
+  assert.deepEqual(history.map((row) => row.status), ["ok", "ok", "warn"]);
+});
+
+test("same-request source_status with different timestamps keeps both history rows (SQLite)", async () => {
+  const db = sqliteDb();
+  const olderTs = 1763047806;
+  const newerTs = 1763047866;
+  const response = await handleIngest(
+    request({
+      events: [],
+      statuses: [
+        { source: "docs", label: "官方文档", last_checked_ts: olderTs, status: "warn", detail: "旧" },
+        { source: "docs", label: "官方文档", last_checked_ts: newerTs, status: "ok", detail: "新" },
+      ],
+      meta: {},
+    }),
+    env(db.DB),
+  );
+  assert.equal(response.status, 200);
+  const snapshot = db.database
+    .prepare("SELECT status FROM source_status WHERE source = ?")
+    .get("docs");
+  assert.equal(snapshot.status, "ok");
+  const history = db.database
+    .prepare("SELECT checked_ts, status FROM status_history WHERE source = ? ORDER BY checked_ts")
+    .all("docs");
+  assert.deepEqual(
+    history.map((row) => ({ checked_ts: row.checked_ts, status: row.status })),
+    [
+      { checked_ts: olderTs, status: "warn" },
+      { checked_ts: newerTs, status: "ok" },
+    ],
+  );
 });

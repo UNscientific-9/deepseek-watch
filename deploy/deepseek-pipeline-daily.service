@@ -1,0 +1,52 @@
+[Unit]
+Description=DeepSeek 观测站每日日报邮件（读前一天数据，渲染 HTML 后发送）
+Wants=network-online.target
+After=network-online.target
+# 只由 deepseek-pipeline-daily.timer 每天 07:00 触发；单次 oneshot，不常驻。
+# 启用前需用户授权：这会给用户每天发一封邮件。
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/deepseek-pipeline
+# env 含 SMTP_HOST / SMTP_USER / SMTP_PASS / MAIL_TO 等，600 root，不进仓库；
+# 前面的 - 表示文件缺失也不阻止启动，由代码按「未配置，跳过」处理。
+EnvironmentFile=-/opt/deepseek-pipeline/env
+Environment=PYTHONPATH=/opt/deepseek-pipeline
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TZ=Asia/Shanghai
+Environment=PIPELINE_DATA_DIR=/var/lib/deepseek-pipeline
+ExecStart=/usr/bin/python3 -m pipeline.daily_report --data-dir /var/lib/deepseek-pipeline --email
+# 只读库 + 写一份 markdown + 发一封邮件，正常几秒；60s 足够，留 300s 兜底。
+TimeoutStartSec=300
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+StateDirectory=deepseek-pipeline
+StateDirectoryMode=0750
+
+# 沙箱：只读运行数据目录（要写 reports/<日期>.md，所以给读写），系统其余只读。
+ProtectSystem=strict
+ReadWritePaths=/var/lib/deepseek-pipeline
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=yes
+# 日报只读 SQLite 与总账，不碰 bundle-vault，不需要任何 capability。
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+# 只做出站 SMTP；不监听任何端口。
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# 一天只跑一次，实际只有几十 MB：192M 软上限 / 256M 兜底。
+MemoryHigh=192M
+MemoryMax=256M
+TasksMax=16

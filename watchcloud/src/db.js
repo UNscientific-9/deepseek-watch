@@ -1,4 +1,4 @@
-import { SOURCE_ORDER } from "./constants.js";
+import { SOURCE_ORDER, STATUS_HISTORY_SIZE } from "./constants.js";
 
 // 历史事件里有一批旧口径的 3 级：DSH 历史版本补录、只有前端版本号变化、
 // 以及明确“未发现可见变化”的记录。数据库里的 level 不改写；展示和筛选统一
@@ -20,21 +20,19 @@ const DISPLAY_LEVEL_SQL = `CASE
   ELSE level
 END`;
 
-// 列表 / RSS / 相邻事件只需要展示字段；payload_json、evidence_json、search_text
-// 是详情页才用的大字段（S-A5）。分开查能明显减小 D1 每行读取与 JSON.parse 开销。
-const LIST_COLUMNS = `id, slug, source, kind, (${DISPLAY_LEVEL_SQL}) AS level, level_label, quality, title, summary,
-  impact, action, signal_count, changed_ts, detected_ts, page_url, archive_url, updated_ts,
-  json_extract(payload_json, '$.recheck.state') AS recheck_state,
-  json_extract(payload_json, '$.recheck.verdict') AS recheck_verdict,
+const BASE_COLUMNS = `id, slug, source, kind, (${DISPLAY_LEVEL_SQL}) AS level, quality, title, summary,
+  impact, action, signal_count, changed_ts, detected_ts, page_url, archive_url`;
+const LIST_COLUMNS = `${BASE_COLUMNS},
   json_extract(payload_json, '$.frontend.totals') AS frontend_totals_json,
   json_extract(payload_json, '$.frontend.main_js') AS frontend_main_js_json,
   json_extract(payload_json, '$.frontend.main_css') AS frontend_main_css_json`;
-const DETAIL_COLUMNS = `${LIST_COLUMNS}, evidence_json, payload_json, search_text`;
+const PAYLOAD_COLUMNS = `${BASE_COLUMNS}, payload_json`;
+const DETAIL_COLUMNS = `${PAYLOAD_COLUMNS}, evidence_json`;
 
 function safeJson(value, fallback) {
+  if (!value) return fallback;
   try {
-    const parsed = JSON.parse(value || "");
-    return parsed === null || parsed === undefined ? fallback : parsed;
+    return JSON.parse(value) ?? fallback;
   } catch {
     return fallback;
   }
@@ -61,7 +59,6 @@ export function rowToEvent(row) {
     source: String(row.source || ""),
     kind: String(row.kind || ""),
     level: Number(row.level || 0),
-    levelLabel: String(row.level_label || ""),
     quality: String(row.quality || "unknown"),
     title: String(row.title || ""),
     summary: String(row.summary || ""),
@@ -74,10 +71,6 @@ export function rowToEvent(row) {
     archiveUrl: String(row.archive_url || ""),
     evidence: safeJson(row.evidence_json, []),
     payload,
-    recheckState: String(row.recheck_state || ""),
-    recheckVerdict: String(row.recheck_verdict || ""),
-    searchText: String(row.search_text || ""),
-    updatedTs: Number(row.updated_ts || 0),
   };
 }
 
@@ -109,7 +102,7 @@ export async function listEvents(db, options = {}) {
   const safeLimit = Math.max(1, Math.min(1000, Number(limit) || 20));
   const safeOffset = Math.max(0, Number(offset) || 0);
   // RSS 需要 DSH 发版的 payload.release_note；列表页仍只取轻量字段。
-  const columns = includePayload ? DETAIL_COLUMNS : LIST_COLUMNS;
+  const columns = includePayload ? PAYLOAD_COLUMNS : LIST_COLUMNS;
   const [countRow, result] = await Promise.all([
     db.prepare(`SELECT COUNT(*) AS total FROM events ${where}`).bind(...params).first(),
     db
@@ -170,9 +163,10 @@ export async function getSlugOwners(db, slugs) {
   return owners;
 }
 
-export async function getEventBySlug(db, slug) {
+export async function getEventBySlug(db, slug, { includeEvidence = true } = {}) {
+  const columns = includeEvidence ? DETAIL_COLUMNS : PAYLOAD_COLUMNS;
   const row = await db
-    .prepare(`SELECT ${DETAIL_COLUMNS} FROM events WHERE slug = ? LIMIT 1`)
+    .prepare(`SELECT ${columns} FROM events WHERE slug = ? LIMIT 1`)
     .bind(String(slug || ""))
     .first();
   return rowToEvent(row);
@@ -195,11 +189,12 @@ function rowToChange(row) {
 }
 
 // 变化明细走单独的表：主事件 payload 只存目录，详情页不再背 diff 正文。
-export async function getEventChanges(db, eventId) {
+async function loadEventChanges(db, eventId, includeDiff) {
+  const columns = `idx, page, level, is_asset, is_error, noise, has_diff, diff_bytes,
+    bullets_json, ${includeDiff ? "diff, " : ""}note`;
   const result = await db
     .prepare(
-      `SELECT idx, page, level, is_asset, is_error, noise, has_diff, diff_bytes,
-              bullets_json, diff, note
+      `SELECT ${columns}
        FROM event_changes WHERE event_id = ? ORDER BY idx`,
     )
     .bind(String(eventId || ""))
@@ -207,27 +202,30 @@ export async function getEventChanges(db, eventId) {
   return (result.results || []).map(rowToChange);
 }
 
+export function getEventChanges(db, eventId) {
+  return loadEventChanges(db, eventId, true);
+}
+
+export function getEventChangeDirectory(db, eventId) {
+  return loadEventChanges(db, eventId, false);
+}
+
 export async function getAdjacentEvents(db, event) {
-  const previousRow = await db
-    .prepare(
-      `SELECT ${LIST_COLUMNS} FROM events
-       WHERE changed_ts < ? OR (changed_ts = ? AND id < ?)
-       ORDER BY changed_ts DESC, id DESC LIMIT 1`,
-    )
-    .bind(event.changedTs, event.changedTs, event.id)
-    .first();
-  const nextRow = await db
-    .prepare(
-      `SELECT ${LIST_COLUMNS} FROM events
-       WHERE changed_ts > ? OR (changed_ts = ? AND id > ?)
-       ORDER BY changed_ts ASC, id ASC LIMIT 1`,
-    )
-    .bind(event.changedTs, event.changedTs, event.id)
-    .first();
-  return {
-    previous: rowToEvent(previousRow),
-    next: rowToEvent(nextRow),
-  };
+  // 邻接导航只需要标题和链接，不能因无关邻居的坏 JSON 带崩当前详情页。
+  const adjacent = (comparison, order) =>
+    db
+      .prepare(
+        `SELECT slug, title FROM events
+         WHERE (changed_ts, id) ${comparison} (?, ?)
+         ORDER BY changed_ts ${order}, id ${order} LIMIT 1`,
+      )
+      .bind(event.changedTs, event.id)
+      .first();
+  const [previous, next] = await Promise.all([
+    adjacent("<", "DESC"),
+    adjacent(">", "ASC"),
+  ]);
+  return { previous, next };
 }
 
 export async function getStatuses(db) {
@@ -252,8 +250,8 @@ export async function getStatuses(db) {
   return rows.sort((a, b) => (order.get(a.source) ?? 99) - (order.get(b.source) ?? 99));
 }
 
-export async function getStatusHistory(db, perSource = 30) {
-  const limit = Math.max(1, Math.min(30, Number(perSource) || 30));
+export async function getStatusHistory(db, perSource = STATUS_HISTORY_SIZE) {
+  const limit = Math.max(1, Math.min(30, Number(perSource) || STATUS_HISTORY_SIZE));
   const results = await Promise.all(
     SOURCE_ORDER.map((source) =>
       db
@@ -330,13 +328,13 @@ export async function getQualityCounts(db) {
   return counts;
 }
 
-export async function getRssDaily(db, days = 14) {
+export async function getRssDaily(db, firstDay, lastDay) {
   const result = await db
     .prepare(
       `SELECT day, source, requests FROM rss_daily
-       ORDER BY day DESC, source ASC LIMIT ?`,
+       WHERE day BETWEEN ? AND ? ORDER BY day DESC, source ASC`,
     )
-    .bind(Math.max(1, Math.min(400, Number(days) * 12)))
+    .bind(firstDay, lastDay)
     .all();
   return (result.results || []).map((row) => ({
     day: String(row.day || ""),

@@ -1,0 +1,39 @@
+[Unit]
+Description=DeepSeek 回放临时材料定时清理
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/deepseek-pipeline
+EnvironmentFile=-/opt/deepseek-pipeline/env
+Environment=PYTHONPATH=/opt/deepseek-pipeline
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TZ=Asia/Shanghai
+ExecStart=/usr/bin/python3 -m pipeline.replay_retention --apply
+TimeoutStartSec=300
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+
+# 隔离运行：系统与 home 只读，只放行 work 下的回放实际根；生产数据保持只读。
+# 回放工作区归 judge_agent 用户，保留覆写 DAC 与属主检查的最小能力以清理其 0700 目录。
+ProtectSystem=strict
+ReadWritePaths=-/srv/deepseek-watch/work
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_FOWNER
+AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+MemoryHigh=128M
+MemoryMax=256M
+TasksMax=16

@@ -70,7 +70,9 @@
               "msg": "使用额度已达上限，请额度恢复后再试",
               "alert": null
             }
-          ]
+          ],
+          "mute": false,
+          "chat": null
         }
       }
     },

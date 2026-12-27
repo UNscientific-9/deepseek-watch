@@ -1,0 +1,13 @@
+[Unit]
+Description=每小时清理已结束的 DeepSeek 回放工作区
+
+[Timer]
+# 每小时整点触发；清理可重复执行，关机错过不补跑。
+OnCalendar=*-*-* *:00:00
+RandomizedDelaySec=0
+AccuracySec=1m
+Persistent=false
+Unit=deepseek-replay-retention.service
+
+[Install]
+WantedBy=timers.target

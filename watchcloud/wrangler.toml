@@ -9,6 +9,4 @@ pages_build_output_dir = "public"
 [[d1_databases]]
 binding = "DB"
 database_name = "deepseek-watch-db"
-database_id = "REPLACE_WITH_YOUR_D1_ID"
-
-
+database_id = "9c4318cc-7db2-4306-9a06-9531d227a28b"

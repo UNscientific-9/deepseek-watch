@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { rowToEvent } from "../src/db.js";
-import { normalizeEvent, normalizeStatus } from "../src/ingest.js";
+import { getEventChangeDirectory, getEventChanges, rowToEvent } from "../src/db.js";
+import { normalizeEvent, normalizeEventDetailed, normalizeStatus, sanitizePayloadUrls } from "../src/ingest.js";
 
 const base = {
   id: "docwatch:491",
@@ -24,6 +24,23 @@ const base = {
   payload: { changes: [] },
 };
 
+test("change directory query omits diff while full changes query includes it", async () => {
+  const queries = [];
+  const db = {
+    prepare(sql) {
+      queries.push(sql);
+      return { bind: () => ({ all: async () => ({ results: [] }) }) };
+    },
+  };
+  await getEventChangeDirectory(db, "event-1");
+  await getEventChanges(db, "event-1");
+  assert.equal(queries.length, 2);
+  assert.doesNotMatch(queries[0], /(?<![_a-z])diff(?![_a-z])/i);
+  assert.match(queries[0], /\bdiff_bytes\b/i);
+  assert.match(queries[0], /\bhas_diff\b/i);
+  assert.match(queries[1], /(?<![_a-z])diff(?![_a-z])/i);
+});
+
 test("normalizes a valid event", () => {
   const event = normalizeEvent(base);
   assert.equal(event.id, base.id);
@@ -41,6 +58,73 @@ test("rejects unknown source, bad level, bad slug and missing changed_ts", () =>
   assert.equal(normalizeEvent({ ...base, changed_ts: 0 }), null);
   assert.equal(normalizeEvent({ ...base, title: "" }), null);
   assert.equal(normalizeEvent({ ...base, page_url: "javascript:alert(1)" }), null);
+});
+
+test("top-level URLs must be structured http(s) URLs", () => {
+  for (const bad of [
+    "javascript:alert(1)",
+    "javascript://example.com/%0aalert(1)",
+    "ftp://example.com/file",
+    "//example.com/page",
+    "http://",
+    "https://?query=1",
+    "https://exa mple.com/page",
+    "https://user:pass@example.com/download",
+    "https://example.com\\file",
+    "https:///example.com",
+    "https://example.com/\npath",
+  ]) {
+    assert.equal(normalizeEvent({ ...base, page_url: bad }), null, `page_url=${bad}`);
+    assert.equal(normalizeEvent({ ...base, archive_url: bad }), null, `archive_url=${bad}`);
+  }
+  const valid = normalizeEvent({
+    ...base,
+    page_url: "  HTTPS://api-docs.deepseek.com/zh-cn/quick_start/pricing/  ",
+    archive_url: "http://example.com/archive?a=1",
+  });
+  assert.ok(valid);
+  assert.equal(valid.pageUrl, "HTTPS://api-docs.deepseek.com/zh-cn/quick_start/pricing/");
+  assert.equal(valid.archiveUrl, "http://example.com/archive?a=1");
+});
+
+test("nested payload URLs are limited to http(s) without mutating the caller", () => {
+  const payload = {
+    quality: "ok",
+    desktop_files: {
+      "win-x64:stable": { url: "javascript:alert(1)", version: "1.0.0" },
+      "mac-arm64:stable": { url: "https://download.deepseek.com/dsh.dmg", version: "1.0.0" },
+    },
+    platforms: [{ platform: "android", sources: [{ label: "商店", url: "file:///local" }] }],
+    sources: [
+      { label: "应用宝", version: "1.0.0", url: "javascript://example.com/%0aalert(1)" },
+      { label: "官网", version: "1.0.0", url: "https://example.com/app" },
+      { label: "无链接", version: "1.0.0" },
+    ],
+  };
+  const outcome = normalizeEventDetailed({ ...base, payload }, base.changed_ts);
+  assert.ok(outcome.event);
+  const stored = JSON.parse(outcome.event.payloadJson);
+  assert.equal(stored.desktop_files["win-x64:stable"].url, "");
+  assert.equal(stored.desktop_files["win-x64:stable"].version, "1.0.0");
+  assert.equal(stored.desktop_files["mac-arm64:stable"].url, "https://download.deepseek.com/dsh.dmg");
+  assert.equal(stored.sources[0].url, "");
+  assert.equal(stored.platforms[0].sources[0].url, "");
+  assert.equal(payload.platforms[0].sources[0].url, "file:///local");
+  assert.equal(stored.sources[1].url, "https://example.com/app");
+  assert.equal(Object.prototype.hasOwnProperty.call(stored.sources[2], "url"), false);
+  assert.equal(payload.desktop_files["win-x64:stable"].url, "javascript:alert(1)");
+  assert.equal(payload.sources[0].url, "javascript://example.com/%0aalert(1)");
+});
+
+test("oversized links are omitted without truncating signed addresses or dropping the event", () => {
+  const longUrl = `https://example.com/${"a".repeat(900)}`;
+  const cleaned = sanitizePayloadUrls({ sources: [{ url: longUrl }], desktop_files: { stable: { url: longUrl } } });
+  assert.equal(cleaned.sources[0].url, "");
+  assert.equal(cleaned.desktop_files.stable.url, "");
+  const exact = longUrl.slice(0, 799) + "😀";
+  const event = normalizeEvent({ ...base, page_url: longUrl, archive_url: exact });
+  assert.equal(event.pageUrl, "");
+  assert.equal(event.archiveUrl, exact);
 });
 
 test("truncates oversized display fields and rejects oversized payload", () => {
@@ -89,6 +173,17 @@ test("rowToEvent exposes the quality column and defaults missing rows to unknown
   });
   assert.equal(event.quality, "partial");
   assert.equal(rowToEvent({ id: "old", slug: "old" }).quality, "unknown");
+});
+
+test("rowToEvent keeps missing, malformed and JSON null fallbacks distinct from valid JSON", () => {
+  for (const value of [undefined, null, "", "null", "{bad"]) {
+    const event = rowToEvent({ payload_json: value, evidence_json: value });
+    assert.deepEqual(event.payload, {});
+    assert.deepEqual(event.evidence, []);
+  }
+  const event = rowToEvent({ payload_json: '{"v":0}', evidence_json: '[""]' });
+  assert.deepEqual(event.payload, { v: 0 });
+  assert.deepEqual(event.evidence, [""]);
 });
 
 test("rowToEvent rebuilds frontend summary from lightweight list columns", () => {

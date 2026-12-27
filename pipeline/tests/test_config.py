@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 import unittest
 from pathlib import Path
-from urllib.parse import urlsplit
+from unittest import mock
 
 from pipeline import config
 
@@ -24,36 +24,21 @@ EXPECTED_INTERVALS = {
     "harness.desktop": 300,
     "app.versions": 1800,
     "fingerprint.catalog": 300,
-    "fingerprint.fp": 1800,
+    "fingerprint.fp": 600,
     "fingerprint.balance": 600,
-    "fingerprint.versions": 1800,
 }
-
-
-def urls_of(task: dict) -> list[str]:
-    """任务里所有会真正联网抓的 URL。"""
-    urls: list[str] = []
-    for key in ("url", "sitemap", "full_url"):
-        if task.get(key):
-            urls.append(task[key])
-    urls.extend(task.get("extra_pages") or ())
-    urls.extend(task.get("data_urls") or ())
-    urls.extend(feed[2] for feed in task.get("feeds") or ())
-    urls.extend(ch.get("url") for ch in task.get("channels") or () if ch.get("url"))
-    return urls
 
 
 class SourceContractTests(unittest.TestCase):
     def test_six_sources_exact(self):
-        self.assertEqual(config.ALL_SOURCES,
-                         ("docs", "chat", "platform", "harness", "app", "fingerprint"))
+        expected = ("docs", "chat", "platform", "harness", "app", "fingerprint")
+        self.assertEqual(config.ALL_SOURCES, expected)
         self.assertEqual(config.SOURCE_ORDER, config.ALL_SOURCES)
 
     def test_unknown_source_rejected(self):
-        with self.assertRaises(KeyError):
-            config.source("twitter")
-        with self.assertRaises(KeyError):
-            config.task("docs.nope")
+        for lookup in (lambda: config.source("twitter"), lambda: config.task("docs.nope")):
+            with self.assertRaises(KeyError):
+                lookup()
 
 
 class TaskContractTests(unittest.TestCase):
@@ -64,16 +49,14 @@ class TaskContractTests(unittest.TestCase):
         for sid, task in config.ALL_TASKS:
             self.assertTrue(task["id"].startswith(sid + "."), task["id"])
 
-    def test_every_task_has_known_compare_kind(self):
-        for _sid, task in config.ALL_TASKS:
-            self.assertIn(task["compare"], config.COMPARE_KINDS, task["id"])
-            self.assertTrue(task["label"], task["id"])
-            self.assertTrue(task["allowed_hosts"], task["id"])
-
-    def test_tasks_do_not_reuse_rules_kind_name(self):
+    def test_task_fields_are_known(self):
         """配置的 kind 和 rules 的信号 kind 是两个词表，混用会让级别静默降成 1 级。"""
         for _sid, task in config.ALL_TASKS:
-            self.assertNotIn("kind", task, f"{task['id']} 仍在使用 kind 字段")
+            with self.subTest(task=task["id"]):
+                self.assertIn(task["compare"], config.COMPARE_KINDS)
+                self.assertTrue(task["label"])
+                self.assertTrue(task["allowed_hosts"])
+                self.assertNotIn("kind", task, f"{task['id']} 仍在使用 kind 字段")
 
     def test_intervals_are_explicitly_locked(self):
         actual = {task["id"]: task["interval_seconds"] for _sid, task in config.ALL_TASKS}
@@ -90,47 +73,48 @@ class TaskContractTests(unittest.TestCase):
 
 
 class WhitelistTests(unittest.TestCase):
-    def test_hosts_are_bare_domains(self):
-        for _sid, task in config.ALL_TASKS:
-            for host in task["allowed_hosts"]:
-                self.assertNotIn("://", host, host)
-                self.assertNotIn("/", host, host)
-                self.assertNotIn(":", host, host)
-                self.assertEqual(host, host.lower(), host)
-
-    def test_no_bare_parent_domain(self):
+    def test_allowed_hosts_are_bare_domains(self):
         """裸域 deepseek.com 会让 *.deepseek.com 全部放行，白名单就失去意义。"""
         for _sid, task in config.ALL_TASKS:
             self.assertNotIn("deepseek.com", task["allowed_hosts"], task["id"])
+            for host in task["allowed_hosts"]:
+                for bad in ("://", "/", ":"):
+                    self.assertNotIn(bad, host, host)
+                self.assertEqual(host, host.lower(), host)
 
     def test_task_cannot_borrow_other_sources_hosts(self):
         """宣传页的任务不许顺手抓 GitHub（白名单放宽是安全边界问题）。"""
         harness_page = config.task("harness.page")["allowed_hosts"]
         self.assertNotIn("api.github.com", harness_page)
         self.assertNotIn("registry.npmjs.org", harness_page)
-        docs = config.task("docs.pages")["allowed_hosts"]
-        self.assertNotIn("chat.deepseek.com", docs)
+        self.assertNotIn("chat.deepseek.com", config.task("docs.pages")["allowed_hosts"])
 
     def test_all_urls_https_and_whitelisted(self):
         from pipeline import fetch
 
         for _sid, task in config.ALL_TASKS:
-            for url in urls_of(task):
+            # 任务里所有会真正联网抓的 URL：入口 / sitemap / 全量接口 / 额外页 / feed / 渠道。
+            urls = [task[key] for key in ("url", "sitemap", "full_url") if task.get(key)]
+            urls.extend(task.get("extra_pages") or ())
+            urls.extend(task.get("data_urls") or ())
+            urls.extend(feed[2] for feed in task.get("feeds") or ())
+            urls.extend(ch.get("url") for ch in task.get("channels") or () if ch.get("url"))
+            for url in urls:
                 self.assertTrue(fetch.validate_url(url, allowed_hosts=task["allowed_hosts"]).hostname,
                                 f"{task['id']} 抓不了 {url}")
 
 
 class AppAndDshTests(unittest.TestCase):
     def test_app_platforms_split(self):
+        # 刻意写字面量而不是 import 模块常量：常量被误删 / 写错时这条要能红。
         platforms = {ch["platform"] for ch in config.task("app.versions")["channels"]}
-        self.assertEqual(platforms, set(config.APP_PLATFORMS))
+        self.assertEqual(platforms, {"ios", "android"})
 
     def test_apk_channel_uses_head(self):
         """官方安装包 22.4MB，用 GET 必然撞 4MB 上限让 App 来源永久失败。"""
         channels = {ch["channel"]: ch for ch in config.task("app.versions")["channels"]}
-        apk = channels["official-apk"]
-        self.assertEqual(apk["method"], "HEAD")
-        self.assertFalse(apk["gives_version"])
+        self.assertEqual(channels["official-apk"]["method"], "HEAD")
+        self.assertFalse(channels["official-apk"]["gives_version"])
         for name, ch in channels.items():
             self.assertIn(ch["method"], ("GET", "HEAD"), name)
             if name != "official-apk":
@@ -163,26 +147,79 @@ class AppAndDshTests(unittest.TestCase):
     def test_paid_probe_has_hard_caps(self):
         api = config.task("fingerprint.fp")["api"]
         self.assertTrue(api["paid"])
-        self.assertLessEqual(api["max_models"], 8)
-        self.assertLessEqual(api["max_paid_requests_per_round"], 12)
+        for field, cap in (("max_models", 8), ("max_paid_requests_per_round", 12)):
+            self.assertLessEqual(api[field], cap, field)
+
+    def test_fingerprint_seed_models_are_real_api_ids(self):
+        """2026-12-04：旧别名 deepseek-chat / deepseek-reasoner 都命中默认模型，必须换成真实 ID。"""
+        self.assertEqual(config.FINGERPRINT_SEED_MODELS, ("deepseek-flash", "deepseek-v4-pro"))
+        self.assertEqual(config.FINGERPRINT_LEGACY_MODELS, ("deepseek-chat", "deepseek-reasoner"))
 
     def test_pricing_url_keeps_trailing_slash(self):
         self.assertTrue(config.PRICING_PAGE_URL.endswith("/"))
 
 
-class DataDirTests(unittest.TestCase):
-    def test_bundle_vault_is_not_derived_from_new_data_dir(self):
-        """旧版正文只存在于旧 webwatch 的状态目录里，不能从新目录派生。"""
-        self.assertNotIn(str(config.DEFAULT_DATA_DIR), str(config.LEGACY_BUNDLE_VAULT_DIR))
+class FingerprintSwitchTests(unittest.TestCase):
+    """指纹付费探针总开关：默认关闭，只有 1/true/yes/on 才开启。"""
 
+    def _enabled(self, raw: str) -> bool:
+        with mock.patch.dict("os.environ", {config.FINGERPRINT_SWITCH_ENV: raw}, clear=False):
+            return config.fingerprint_probe_enabled()
+
+    def test_default_is_off(self):
+        self.assertFalse(self._enabled(""))
+
+    def test_truthy_values(self):
+        for raw in ("1", "true", " TRUE ", "yes", "on", "On"):
+            self.assertTrue(self._enabled(raw), raw)
+
+    def test_falsey_values(self):
+        for raw in ("0", "false", "no", "off", "enabled", "  "):
+            self.assertFalse(self._enabled(raw), raw)
+
+
+class FingerprintObserverModeTests(unittest.TestCase):
+    """观测点模式开关：默认 auto；未知值直接报错，不静默当默认。"""
+
+    def _mode(self, raw: str) -> str:
+        with mock.patch.dict("os.environ", {config.FINGERPRINT_OBSERVER_MODE_ENV: raw}, clear=False):
+            return config.fingerprint_observer_mode()
+
+    def test_default_is_auto(self):
+        self.assertEqual(self._mode(""), "auto")
+
+    def test_values_and_chinese_aliases(self):
+        for raw, expected in (("auto", "auto"), ("concurrent", "concurrent"),
+                              ("rotate", "rotate"), ("并发", "concurrent"), ("轮流", "rotate")):
+            self.assertEqual(self._mode(raw), expected, raw)
+
+    def test_unknown_value_raises(self):
+        with self.assertRaises(ValueError):
+            config.parse_fingerprint_observer_mode("everywhere")
+
+
+class EnvIntTests(unittest.TestCase):
+    """_env_int：空值 / 纯空白按「没配置」用默认值，正常整数照常解析。"""
+
+    NAME = "PIPELINE_TEST_ENV_INT"
+
+    def test_env_int(self):
+        cases = (("unset", None, 7), ("blank", "", 7), ("spaces", "   ", 7),
+                 ("tab_newline", "\t\n", 7), ("int", "12", 12))
+        for name, raw, expected in cases:
+            with self.subTest(case=name):
+                env = {} if raw is None else {self.NAME: raw}
+                with mock.patch.dict(os.environ, env, clear=raw is None):
+                    self.assertEqual(config._env_int(self.NAME, 7), expected)
+
+
+class DataDirTests(unittest.TestCase):
     def test_drive_root_paths_are_rejected(self):
         if os.name != "nt":
             self.skipTest("只在 Windows 上校验盘符根")
-        self.assertTrue(config.looks_like_drive_root("/var/lib/deepseek-watch"))
-        self.assertTrue(config.looks_like_drive_root("E:\\var"))
         # "C:" 不是绝对路径，但会拼出「C 盘当前目录」这种不可预期位置。
-        self.assertTrue(config.looks_like_drive_root("C:"))
-        self.assertTrue(config.looks_like_drive_root("C:foo"))
+        for path in ("/var/lib/deepseek-watch", "E:\\var", "C:", "C:foo"):
+            self.assertTrue(config.looks_like_drive_root(path), path)
         self.assertFalse(config.looks_like_drive_root(config.DEFAULT_DATA_DIR))
 
     def test_resolve_data_dir_prefers_explicit(self):
@@ -194,6 +231,17 @@ class DataDirTests(unittest.TestCase):
             self.skipTest("只在 Windows 上校验默认目录")
         repo_root = Path(__file__).resolve().parents[2]
         self.assertIn(str(repo_root), str(config.DEFAULT_DATA_DIR))
+
+    def test_default_data_dir_posix_branch(self):
+        """POSIX 分支默认 /var/lib/deepseek-pipeline。
+
+        Windows 的 Path 分隔符是反斜杠，直接比字符串会误报；统一用
+        as_posix() 比，两个平台都能跑。
+        """
+        with mock.patch.object(os, "name", "posix"), \
+                mock.patch.dict(os.environ, {"PIPELINE_DATA_DIR": ""}, clear=False):
+            self.assertEqual(config._default_data_dir().as_posix(),
+                             "/var/lib/deepseek-pipeline")
 
 
 if __name__ == "__main__":

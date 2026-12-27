@@ -1,11 +1,17 @@
+import { decodeUtf8, readBytesLimited } from "./body.js";
 import { isSource, levelLabel, SOURCE_ORDER } from "./constants.js";
 import { getSlugOwners } from "./db.js";
+import { normalizeHttpUrl, safeHttpUrl } from "./url.js";
 
 const MAX_EVENTS = 100;
 const MAX_STATUSES = 20;
 const MAX_BODY_BYTES = 4_000_000;
 const MAX_EVIDENCE = 20;
 const MAX_EVIDENCE_CHARS = 1000;
+// 详情页「元数据对照表」（payload.meta）：行数 / 列宽与契约第 1 节一致。
+const MAX_META_ROWS = 12;
+const MAX_META_LABEL_CHARS = 24;
+const MAX_META_VALUE_CHARS = 120;
 const MAX_PAYLOAD_CHARS = 60_000;
 const MAX_BATCH_STATEMENTS = 50;
 // 单次请求的总 statement 上限：100 条事件 × 每组变化 1 条 INSERT 时，
@@ -38,6 +44,7 @@ const MAX_MODELS_IN_SNAPSHOT = 50;
 const MAX_PUSH_META_CHARS = 8000;
 const MAX_PUSH_META_ERRORS = 40;
 const MAX_PUSH_META_ERROR_CHARS = 1000;
+const MAX_SIGNAL_COUNT = 100_000;
 const UTF8 = new TextEncoder();
 
 function charLength(value) {
@@ -64,12 +71,6 @@ function pickStrings(value, limit, maxChars) {
     .filter((item) => typeof item === "string" && item.trim())
     .slice(0, limit)
     .map((item) => text(item, maxChars));
-}
-
-function httpUrl(value) {
-  const raw = String(value ?? "").trim();
-  if (!raw) return "";
-  return /^https?:\/\/[^\s]+$/i.test(raw) ? raw.slice(0, 800) : null;
 }
 
 function int(value, fallback = 0) {
@@ -104,11 +105,13 @@ function safeEqual(a, b) {
 }
 
 function authOk(request, env) {
-  const configured = env.INGEST_TOKEN || "";
+  const configured = String(env.INGEST_TOKEN ?? "").trim();
   if (!configured) return false;
   const header = request.headers.get("authorization") || "";
-  const match = header.match(/^Bearer\s+(.+)$/i);
-  return Boolean(match && safeEqual(match[1], configured));
+  const match = header.trim().match(/^Bearer\s+(.+)$/i);
+  if (!match) return false;
+  const token = match[1].trim();
+  return Boolean(token) && safeEqual(token, configured);
 }
 
 function shortHash(value) {
@@ -160,6 +163,56 @@ function normalizeChangesDetail(raw) {
   return changes;
 }
 
+// payload.meta 是详情页的「元数据对照表」：不是数组就删键；逐行只留 label 非空的对象行，
+// label / before / after 按契约裁剪（before/after 一律转字符串，空串由页面显示「（无）」），
+// 最多 12 行；清洗后没有可用行也删键，历史事件序列化结果因此完全不变。
+// 只做一层浅拷贝，不改调用方对象，也不改 60,000 字符总上限的判定逻辑。
+export function sanitizeMeta(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
+  if (!Object.prototype.hasOwnProperty.call(payload, "meta")) return payload;
+  const rows = [];
+  for (const item of Array.isArray(payload.meta) ? payload.meta : []) {
+    if (rows.length >= MAX_META_ROWS) break;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const label = text(item.label, MAX_META_LABEL_CHARS);
+    if (!label) continue;
+    rows.push({
+      label,
+      before: text(item.before, MAX_META_VALUE_CHARS),
+      after: text(item.after, MAX_META_VALUE_CHARS),
+    });
+  }
+  const cleaned = { ...payload };
+  if (rows.length) cleaned.meta = rows;
+  else delete cleaned.meta;
+  return cleaned;
+}
+
+function cleanLink(item) {
+  if (!item || typeof item !== "object" || Array.isArray(item) || !Object.hasOwn(item, "url")) return item;
+  const url = safeHttpUrl(item.url);
+  return url === item.url ? item : { ...item, url };
+}
+
+function cleanSources(item) {
+  if (!Array.isArray(item?.sources)) return item;
+  return { ...item, sources: item.sources.map(cleanLink) };
+}
+
+export function sanitizePayloadUrls(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
+  let cleaned = cleanSources(payload);
+  if (Array.isArray(payload.platforms)) {
+    cleaned = { ...cleaned, platforms: payload.platforms.map(cleanSources) };
+  }
+  const files = payload.desktop_files;
+  if (files && typeof files === "object" && !Array.isArray(files)) {
+    const entries = Object.entries(files).map(([channel, file]) => [channel, cleanLink(file)]);
+    cleaned = { ...cleaned, desktop_files: Object.fromEntries(entries) };
+  }
+  return cleaned;
+}
+
 export function normalizeEventDetailed(raw, nowTs = Math.floor(Date.now() / 1000)) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return { event: null, reason: "event must be an object" };
@@ -193,8 +246,8 @@ export function normalizeEventDetailed(raw, nowTs = Math.floor(Date.now() / 1000
   const detectedTsRaw = int(raw.detected_ts, nowTs) || nowTs;
   const detectedTs = Math.max(946_684_800, Math.min(detectedTsRaw, nowTs + 86400));
 
-  const pageUrl = httpUrl(raw.page_url);
-  const archiveUrl = httpUrl(raw.archive_url);
+  const pageUrl = normalizeHttpUrl(raw.page_url);
+  const archiveUrl = normalizeHttpUrl(raw.archive_url);
   if (pageUrl === null) return { event: null, reason: "invalid page_url" };
   if (archiveUrl === null) return { event: null, reason: "invalid archive_url" };
 
@@ -205,9 +258,10 @@ export function normalizeEventDetailed(raw, nowTs = Math.floor(Date.now() / 1000
   }
   const rawQuality = typeof raw.payload.quality === "string" ? raw.payload.quality.trim() : "";
   const quality = QUALITY_VALUES.has(rawQuality) ? rawQuality : "unknown";
+  const payload = sanitizePayloadUrls(sanitizeMeta(raw.payload));
   let payloadJson = "{}";
   try {
-    payloadJson = JSON.stringify(raw.payload);
+    payloadJson = JSON.stringify(payload);
   } catch {
     return { event: null, reason: "invalid payload" };
   }
@@ -233,7 +287,7 @@ export function normalizeEventDetailed(raw, nowTs = Math.floor(Date.now() / 1000
       summary,
       impact,
       action,
-      signalCount: Math.max(1, int(raw.signal_count, 1)),
+      signalCount: Math.min(MAX_SIGNAL_COUNT, Math.max(1, int(raw.signal_count, 1))),
       changedTs,
       detectedTs,
       pageUrl,
@@ -565,10 +619,16 @@ function eventChangesStatements(env, event, nowTs) {
 }
 
 // 状态行先 upsert 快照，再按 lastCheckedTs 记一条历史（同一次巡检只记一条，重推不堆积）。
-// 两段 SQL 是线上契约，模板字面量逐字节照搬，缩进不动。
+// 迟到的巡检只补历史。同一时刻重报允许更正，避免快照与历史显示不同状态。
 function buildStatusStatements(env, statuses, nowTs) {
   const statements = [];
+  const checks = new Map();
   for (const status of statuses) {
+    const ts = status.lastCheckedTs;
+    const checked = ts > 0 && ts <= nowTs + 300 ? ts : null;
+    checks.set(`${status.source}:${checked}`, { ...status, lastCheckedTs: checked });
+  }
+  for (const status of checks.values()) {
     statements.push(
       env.DB.prepare(
           `INSERT INTO source_status
@@ -581,7 +641,10 @@ function buildStatusStatements(env, statuses, nowTs) {
              last_event_ts = excluded.last_event_ts,
              status = excluded.status,
              detail = excluded.detail,
-             updated_ts = excluded.updated_ts`,
+             updated_ts = excluded.updated_ts
+           WHERE source_status.last_checked_ts IS NULL
+              OR source_status.last_checked_ts > ?
+              OR excluded.last_checked_ts >= source_status.last_checked_ts`,
       ).bind(
         status.source,
         status.label,
@@ -591,14 +654,18 @@ function buildStatusStatements(env, statuses, nowTs) {
         status.status,
         status.detail,
         status.updatedTs || nowTs,
+        nowTs + 300,
       ),
     );
     if (!status.lastCheckedTs) continue;
     statements.push(
       env.DB.prepare(
-            `INSERT OR IGNORE INTO status_history
+            `INSERT INTO status_history
                (source, status, checked_ts, detail, created_ts)
-             VALUES (?, ?, ?, ?, ?)`,
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(source, checked_ts) DO UPDATE SET
+               status = excluded.status, detail = excluded.detail
+             WHERE status_history.status <> excluded.status OR status_history.detail <> excluded.detail`,
       ).bind(
         status.source,
         status.status,
@@ -612,36 +679,10 @@ function buildStatusStatements(env, statuses, nowTs) {
 }
 
 async function readBodyLimited(request, maxBytes) {
+  // ingest 把「没有 body」当作空 JSON 处理（随后由 JSON.parse 报 400），而不是 413。
   if (!request.body) return "";
-  const reader = request.body.getReader();
-  const chunks = [];
-  let received = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      received += value.byteLength;
-      if (received > maxBytes) {
-        await reader.cancel().catch(() => {});
-        return null;
-      }
-      chunks.push(value);
-    }
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // 忽略 release 失败
-    }
-  }
-  const merged = new Uint8Array(received);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder("utf-8", { fatal: false }).decode(merged);
+  const bytes = await readBytesLimited(request, maxBytes);
+  return bytes === null ? null : decodeUtf8(bytes);
 }
 
 // 统一错误响应形状：{ ok: false, error, ...extra }，HTTP 状态由调用处给。

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { onRequest } from "../src/app.js";
+import { EVENTS, createFixtureDb } from "./_fixtures.js";
 
 const SITE = "https://deepseek-watch.pages.dev";
 let requestSeq = 0;
@@ -108,10 +109,18 @@ async function quiet(callback) {
   }
 }
 
+function healthyStatusRows(nowTs = Math.floor(Date.now() / 1000)) {
+  return [{ source: "docs", label: "官方文档", status: "ok", last_checked_ts: nowTs - 60, detail: "" }];
+}
+
 test("healthz returns 200 with lastIngestAt when ingest is recent and token is configured", async () => {
   const lastIngestTs = Math.floor(Date.now() / 1000) - 60;
   const response = await call("/healthz", {
-    DB: fakeDb({ eventCount: 7, lastIngestAt: lastIngestTs }),
+    DB: fakeDb({
+      eventCount: 7,
+      lastIngestAt: lastIngestTs,
+      statusRows: healthyStatusRows(),
+    }),
     INGEST_TOKEN: "test-token",
   });
   assert.equal(response.status, 200);
@@ -125,11 +134,14 @@ test("healthz returns 200 with lastIngestAt when ingest is recent and token is c
   assert.equal(data.error, undefined);
 });
 
-
 test("healthz returns 503 with lastIngestAt when last ingest is older than 15 minutes", async () => {
   const lastIngestTs = Math.floor(Date.now() / 1000) - 16 * 60;
   const response = await call("/healthz", {
-    DB: fakeDb({ eventCount: 7, lastIngestAt: lastIngestTs }),
+    DB: fakeDb({
+      eventCount: 7,
+      lastIngestAt: lastIngestTs,
+      statusRows: healthyStatusRows(),
+    }),
     INGEST_TOKEN: "test-token",
   });
   assert.equal(response.status, 503);
@@ -144,7 +156,11 @@ test("healthz returns 503 with lastIngestAt when last ingest is older than 15 mi
 test("healthz returns 503 when INGEST_TOKEN is not configured", async () => {
   const lastIngestTs = Math.floor(Date.now() / 1000) - 60;
   const response = await call("/healthz", {
-    DB: fakeDb({ eventCount: 1, lastIngestAt: lastIngestTs }),
+    DB: fakeDb({
+      eventCount: 1,
+      lastIngestAt: lastIngestTs,
+      statusRows: healthyStatusRows(),
+    }),
   });
   assert.equal(response.status, 503);
   const data = await response.json();
@@ -156,7 +172,7 @@ test("healthz returns 503 when INGEST_TOKEN is not configured", async () => {
 
 test("healthz returns 503 when last_ingest_at has never been written", async () => {
   const response = await call("/healthz", {
-    DB: fakeDb({ eventCount: 0, lastIngestAt: null }),
+    DB: fakeDb({ eventCount: 0, lastIngestAt: null, statusRows: healthyStatusRows() }),
     INGEST_TOKEN: "test-token",
   });
   assert.equal(response.status, 503);
@@ -216,6 +232,25 @@ test("healthz returns 503 when source status has not been refreshed for 90 minut
   assert.equal(data.error, "sources_stale");
 });
 
+test("healthz rejects a fresh failure combined with an expired or invalid success", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  for (const checked of [now - 100 * 60, 0, now * 1000]) {
+    const response = await call("/healthz", {
+      DB: fakeDb({
+        eventCount: 7,
+        lastIngestAt: now - 60,
+        statusRows: [
+          { source: "docs", status: "error", last_checked_ts: now - 60 },
+          { source: "chat", status: "ok", last_checked_ts: checked },
+        ],
+      }),
+      INGEST_TOKEN: "test-token",
+    });
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error, "sources_degraded");
+  }
+});
+
 test("healthz stays 200 when only some sources are in error", async () => {
   const now = Math.floor(Date.now() / 1000);
   const response = await call("/healthz", {
@@ -235,6 +270,79 @@ test("healthz stays 200 when only some sources are in error", async () => {
   assert.deepEqual(data.sources.map((item) => item.source), ["docs", "chat"]);
 });
 
+test("healthz returns 503 with sources_missing when source_status is empty", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const response = await call("/healthz", {
+    DB: fakeDb({ eventCount: 7, lastIngestAt: now - 60, statusRows: [] }),
+    INGEST_TOKEN: "test-token",
+  });
+  assert.equal(response.status, 503);
+  const data = await response.json();
+  assert.equal(data.ok, false);
+  assert.equal(data.error, "sources_missing");
+  assert.ok(data.problems.includes("sources_missing"));
+  assert.deepEqual(data.sources, []);
+});
+
+test("healthz returns 503 when no source has a valid last_checked_ts", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const response = await call("/healthz", {
+    DB: fakeDb({
+      eventCount: 7,
+      lastIngestAt: now - 60,
+      statusRows: [
+        { source: "docs", label: "官方文档", status: "ok", last_checked_ts: 0, detail: "" },
+        { source: "chat", label: "Chat 网页", status: "ok", last_checked_ts: null, detail: "" },
+      ],
+    }),
+    INGEST_TOKEN: "test-token",
+  });
+  assert.equal(response.status, 503);
+  const data = await response.json();
+  assert.equal(data.error, "sources_never_checked");
+  assert.ok(data.problems.includes("sources_never_checked"));
+  assert.ok(data.sources.every((item) => item.lastCheckedAt === null && item.lastCheckedTs === 0));
+});
+
+test("healthz returns 503 when every source is only warn or unknown", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  for (const statusRows of [
+    [{ source: "docs", label: "官方文档", status: "warn", last_checked_ts: now - 60, detail: "延迟" }],
+    [{ source: "docs", label: "官方文档", status: "unknown", last_checked_ts: now - 60, detail: "" }],
+    [
+      { source: "docs", label: "官方文档", status: "warn", last_checked_ts: now - 60, detail: "延迟" },
+      { source: "chat", label: "Chat 网页", status: "unknown", last_checked_ts: now - 60, detail: "" },
+    ],
+  ]) {
+    const response = await call("/healthz", {
+      DB: fakeDb({ eventCount: 7, lastIngestAt: now - 60, statusRows }),
+      INGEST_TOKEN: "test-token",
+    });
+    assert.equal(response.status, 503);
+    const data = await response.json();
+    assert.equal(data.error, "sources_degraded");
+    assert.ok(data.problems.includes("sources_degraded"));
+  }
+});
+
+test("healthz returns 503 when sources are degraded and none is healthy", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const response = await call("/healthz", {
+    DB: fakeDb({
+      eventCount: 7,
+      lastIngestAt: now - 60,
+      statusRows: [
+        { source: "docs", label: "官方文档", status: "error", last_checked_ts: now - 60, detail: "抓取失败" },
+        { source: "chat", label: "Chat 网页", status: "warn", last_checked_ts: now - 60, detail: "延迟" },
+      ],
+    }),
+    INGEST_TOKEN: "test-token",
+  });
+  assert.equal(response.status, 503);
+  const data = await response.json();
+  assert.equal(data.error, "sources_degraded");
+});
+
 test("healthz exposes catalog freshness and flags a stale model catalog", async () => {
   const now = Math.floor(Date.now() / 1000);
   const checkedAt = new Date((now - 3 * 86400) * 1000).toISOString();
@@ -242,6 +350,7 @@ test("healthz exposes catalog freshness and flags a stale model catalog", async 
     DB: fakeDb({
       eventCount: 7,
       lastIngestAt: now - 60,
+      statusRows: healthyStatusRows(now),
       metaValues: {
         models_snapshot: JSON.stringify({
           checked_at: checkedAt,
@@ -269,6 +378,7 @@ test("healthz flags repeated catalog failures even when the last snapshot is fre
     DB: fakeDb({
       eventCount: 7,
       lastIngestAt: now - 60,
+      statusRows: healthyStatusRows(now),
       metaValues: {
         models_snapshot: JSON.stringify({
           checked_at: checkedAt,
@@ -293,6 +403,7 @@ test("healthz keeps a fresh model catalog out of the problem list", async () => 
     DB: fakeDb({
       eventCount: 7,
       lastIngestAt: now - 60,
+      statusRows: healthyStatusRows(now),
       metaValues: {
         models_snapshot: JSON.stringify({ checked_at: checkedAt, models: [{ id: "deepseek-v4-pro" }] }),
       },
@@ -309,7 +420,7 @@ test("healthz keeps a fresh model catalog out of the problem list", async () => 
 test("healthz reports null catalog fields when no snapshot has been pushed yet", async () => {
   const now = Math.floor(Date.now() / 1000);
   const response = await call("/healthz", {
-    DB: fakeDb({ eventCount: 0, lastIngestAt: now - 60 }),
+    DB: fakeDb({ eventCount: 0, lastIngestAt: now - 60, statusRows: healthyStatusRows(now) }),
     INGEST_TOKEN: "test-token",
   });
   assert.equal(response.status, 200);
@@ -372,7 +483,7 @@ test("status page renders the capture and push panel from meta", async () => {
         dead_letter_count: "1",
         backlog_count: "4",
         source_counts: JSON.stringify({ docs: 100, chat: 20, platform: 5, harness: 2, fingerprint: 1 }),
-        collection_errors: JSON.stringify([{ source: "watchsite", detail: "事件目录不存在：/events" }]),
+        collection_errors: JSON.stringify([{ source: "watchsite", detail: "事件目录不存在：D:/events" }]),
         models_snapshot: JSON.stringify({
           checked_at: checkedAt,
           catalog_available: true,
@@ -401,7 +512,7 @@ test("status page renders the capture and push panel from meta", async () => {
   assert.match(html, /待重试（被拒收）/);
   assert.match(html, /死信（不再重推）/);
   assert.match(html, /积压未推送/);
-  assert.match(html, /事件目录不存在：\/events/);
+  assert.match(html, /事件目录不存在：D:\/events/);
   assert.match(html, /待核实/);
   // 模型目录的「最近检查」卡片已移除：只显示检查时间没有信息量。
   assert.doesNotMatch(html, /pipeline-label">模型目录/);
@@ -427,7 +538,6 @@ test("fingerprint source page renders the stored models snapshot", async () => {
     models: [
       {
         id: "deepseek-flash",
-        version: "DeepSeek-V4.1-Flash-1017",
         fingerprint: "bc19ba97",
         fingerprint_checked_at: "2026-11-16T10:50:00Z",
         first_seen: "2026-11-16T10:50:00Z",
@@ -444,7 +554,8 @@ test("fingerprint source page renders the stored models snapshot", async () => {
   const html = await response.text();
   assert.match(html, /当前模型目录/);
   assert.match(html, /deepseek-flash/);
-  assert.match(html, /DeepSeek-V4\.1-Flash-1017/);
+  // 2026-12-11 R18：价格页版本列已下线。
+  assert.doesNotMatch(html, /价格页版本/);
 });
 
 test("home page shows an explicit ERROR state when common data cannot be read", async () => {
@@ -527,6 +638,92 @@ test("changes route returns 404 for an unknown slug", async () => {
   assert.equal(response.status, 404);
 });
 
+test("detail route reads the change directory without the diff body", async () => {
+  const db = fakeDb({
+    eventRow,
+    changesRows: [
+      {
+        idx: 0,
+        page: "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/",
+        level: 3,
+        is_asset: 0,
+        is_error: 0,
+        noise: 0,
+        has_diff: 1,
+        diff_bytes: 12,
+        bullets_json: '["输出价 13.5 → 15"]',
+        diff: "－13.5\n＋15",
+        note: "",
+      },
+    ],
+  });
+  const response = await call("/e/docwatch-491", { DB: db, INGEST_TOKEN: "test-token" });
+  assert.equal(response.status, 200);
+  const changeQueries = db.queries.filter((sql) => /FROM event_changes/i.test(sql));
+  assert.equal(changeQueries.length, 1);
+  assert.doesNotMatch(changeQueries[0], /(?<![_a-z])diff(?![_a-z])/i);
+  assert.match(changeQueries[0], /\bdiff_bytes\b/i);
+  assert.match(changeQueries[0], /\bhas_diff\b/i);
+  const html = await response.text();
+  assert.match(html, /href="\/e\/docwatch-491\/changes"/);
+  assert.doesNotMatch(html, /class="diff-cell/);
+});
+
+test("detail route keeps the compare link for diff-only change rows", async () => {
+  const response = await call("/e/docwatch-491", {
+    DB: fakeDb({
+      eventRow,
+      changesRows: [
+        {
+          idx: 0,
+          page: "pricing",
+          level: 3,
+          is_asset: 0,
+          is_error: 0,
+          noise: 0,
+          has_diff: 1,
+          diff_bytes: 12,
+          bullets_json: "[]",
+          note: "",
+        },
+      ],
+    }),
+    INGEST_TOKEN: "test-token",
+  });
+  assert.equal(response.status, 200);
+  const html = await response.text();
+  assert.match(html, /href="\/e\/docwatch-491\/changes"/);
+  assert.match(html, /查看完整对比/);
+});
+
+test("changes route still reads the diff body for comparison", async () => {
+  const db = fakeDb({
+    eventRow,
+    changesRows: [
+      {
+        idx: 0,
+        page: "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/",
+        level: 3,
+        is_asset: 0,
+        is_error: 0,
+        noise: 0,
+        has_diff: 1,
+        diff_bytes: 12,
+        bullets_json: '["输出价 13.5 → 15"]',
+        diff: "－13.5\n＋15",
+        note: "",
+      },
+    ],
+  });
+  const response = await call("/e/docwatch-491/changes", { DB: db, INGEST_TOKEN: "test-token" });
+  assert.equal(response.status, 200);
+  const changeQueries = db.queries.filter((sql) => /FROM event_changes/i.test(sql));
+  assert.equal(changeQueries.length, 1);
+  assert.match(changeQueries[0], /(?<![_a-z])diff(?![_a-z])/i);
+  const html = await response.text();
+  assert.match(html, /class="diff-cell is-del"/);
+});
+
 test("changes route shows the empty state when an old event has no stored rows", async () => {
   const response = await call("/e/docwatch-491/changes", {
     DB: fakeDb({ eventRow, changesRows: [] }),
@@ -550,6 +747,20 @@ test("feed.xml renders stored events as RSS items", async () => {
   assert.match(body, /<guid isPermaLink="false">docwatch:491<\/guid>/);
   // RSS 要带 DSH 完整更新日志，查询必须包含 payload_json（LIST_COLUMNS 没有它）。
   assert.ok(db.queries.some((sql) => /payload_json/.test(sql)));
+});
+
+test("feed.xml returns a simple maintenance notice when rss_paused is set", async () => {
+  const response = await call("/feed.xml", {
+    DB: fakeDb({ metaValues: { rss_paused: "1" }, eventCount: 1, eventRows: [eventRow] }),
+    INGEST_TOKEN: "test-token",
+  });
+  assert.equal(response.status, 200);
+  const body = await response.text();
+  assert.match(body, /RSS 暂停更新/);
+  assert.match(body, /误报/);
+  assert.match(body, /致歉/);
+  assert.doesNotMatch(body, /docwatch:491/);
+  assert.doesNotMatch(body, /<title>\[重要\] 价格调整<\/title>/);
 });
 
 test("feed.xml includes the full DSH release note from payload", async () => {
@@ -666,7 +877,7 @@ test("home still reads status data for the live status strip", async () => {
   assert.ok(statusQueries(db).length >= 1);
 });
 
-test("home renders the quality badge from the events column", async () => {
+test("home ignores the events quality column for badges", async () => {
   const db = fakeDb({
     eventCount: 1,
     eventRows: [{ ...eventRow, quality: "partial" }],
@@ -674,7 +885,7 @@ test("home renders the quality badge from the events column", async () => {
   const response = await call("/", { DB: db, INGEST_TOKEN: "test-token" });
   assert.equal(response.status, 200);
   const html = await response.text();
-  assert.match(html, /quality-badge quality-partial">待核实/);
+  assert.doesNotMatch(html, /quality-badge/);
 });
 
 test("detail route exposes the quality column and level decision from payload", async () => {
@@ -691,7 +902,55 @@ test("detail route exposes the quality column and level decision from payload", 
   });
   assert.equal(response.status, 200);
   const html = await response.text();
-  assert.match(html, /已按证据修正/);
+  assert.doesNotMatch(html, /quality-badge/);
   assert.match(html, /判级依据/);
   assert.match(html, /证据与结论不一致，已按证据修正/);
+});
+
+// 首页默认只看「重要 + 值得看」：这是「默认视图」而不是用户点的筛选，必须有明确出口。
+test("home defaults to important plus worth-reading and ?level=all restores every level", async () => {
+  const env = { DB: createFixtureDb(), INGEST_TOKEN: "test-token" };
+  const countSignals = (html) => (html.match(/<article class="signal /g) || []).length;
+  const home = await (await call("/", env)).text();
+  const all = await (await call("/?level=all", env)).text();
+  const explicit = await (await call("/?level=high", env)).text();
+  const important = await (await call("/?level=3", env)).text();
+
+  assert.equal(countSignals(all), EVENTS.length, "?level=all 必须列出全部级别");
+  assert.ok(countSignals(home) > 0, "默认视图不能是空的");
+  assert.ok(countSignals(home) < countSignals(all), "默认视图必须真的按级别过滤");
+  assert.equal(countSignals(home), countSignals(explicit), "/ 与 /?level=high 必须是同一份内容");
+  assert.ok(countSignals(important) < countSignals(home), "只看 3 级必须比默认视图更窄");
+
+  // 默认视图不额外占一行选择项：重要 / 值得看两行淡亮表示「在范围内」，没有单选态。
+  assert.match(home, /href="\/\?level=all"/);
+  assert.match(home, /重要与值得看/);
+  assert.match(home, /级别：重要 \+ 值得看/);
+  assert.doesNotMatch(home, /class="level-option[^"]*is-active"/);
+  assert.match(home, /class="level-option level-option-3 is-included"/);
+  assert.match(home, /class="level-option level-option-2 is-included"/);
+  assert.doesNotMatch(home, /level-option-1 is-included/);
+  assert.doesNotMatch(home, /level-option-0 is-included/);
+  // 搜索按全站所有级别查，不能带着默认视图把轻微级命中藏掉。
+  assert.match(home, /<input type="hidden" name="level" value="all">/);
+  assert.doesNotMatch(all, /class="level-option level-option-high is-active"/);
+  assert.match(all, /class="level-option is-active" href="\/\?level=all"/);
+  // 「所有级别」不能因为 Number("") === 0 被当成噪音。
+  assert.match(all, /<h2 id="feed-title">最新变化<\/h2>/);
+  assert.doesNotMatch(all, /<h2 id="feed-title">噪音记录<\/h2>/);
+});
+
+// 三格数字与来源健康度已搬到页尾上方：位置错了就等于「首屏又变长了」。
+test("home puts the site status block after the feed", async () => {
+  const response = await call("/", { DB: createFixtureDb(), INGEST_TOKEN: "test-token" });
+  const html = await response.text();
+  const hero = html.indexOf('<section class="hero"');
+  const grid = html.indexOf('<div class="home-grid"');
+  const status = html.indexOf('<section class="site-status"');
+  const footer = html.indexOf("<footer");
+  assert.ok(hero >= 0 && grid > hero, "hero 必须排在信号流前面");
+  assert.ok(status > grid, "站点状态区必须在信号流之后");
+  assert.ok(footer > status, "站点状态区必须在页尾之前");
+  assert.match(html, /<dt>已记录<\/dt>/);
+  assert.match(html, /class="status-strip/);
 });

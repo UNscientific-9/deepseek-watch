@@ -1,65 +1,29 @@
-# deploy —— Linux systemd 单元示例
+# 部署说明
 
-本目录提供采集器、推送器与可选复核服务的 systemd 单元示例。所有服务只做出站 HTTPS，不新开公网端口。
+本文给通用部署步骤；所有域名、ID 和路径都需替换成你自己的环境。
 
-## 文件
+## 权限模型
 
-| 文件 | 用途 |
-|---|---|
-| `deepseek-webwatch.service` / `.timer` | 网页 / DSH 更新 / 模型目录 / 价格页 / 指纹巡检 |
-| `deepseek-watch-push.service` / `.timer` | 把事件推送到站点 |
-| `deepseek-recheck.service` / `.timer` | 可选：用本机 Claude Code 复核新前端事件（高级功能，按需启用） |
-| `docwatch/deploy/docwatch-v2.service` / `.timer` | 文档站巡检 |
+服务以非 root 运行用户运行。目录授权使用 setfacl，需要 CAP_DAC_READ_SEARCH；同步失败时自动回滚。
 
-## 通用部署步骤
+## 同步范围
 
-1. 创建目录与运行用户（示例）：
+同步范围包括 pipeline/ 目录和以下十六个 systemd 单元：
 
-   ```bash
-   sudo useradd --system --home /opt/deepseek-watch --shell /usr/sbin/nologin deepseek-watch
-   sudo install -d -m 0755 /opt/deepseek-watch
-   ```
+- deepseek-pipeline.service / deepseek-pipeline.timer
+- deepseek-pipeline-full.service / deepseek-pipeline-full.timer
+- deepseek-pipeline-daily.service / deepseek-pipeline-daily.timer
+- deepseek-judge.service / deepseek-judge.timer
+- deepseek-replay-retention.service / deepseek-replay-retention.timer
 
-2. 把仓库代码放到 `/opt/deepseek-watch`，按需调整 unit 中的 `User=`、`WorkingDirectory=`、`EnvironmentFile=`。
+工作目录为 /opt/deepseek-pipeline/pipeline，数据目录为 /var/lib/deepseek-pipeline。
+`PIPELINE_ROUND_BUDGET=240` 是轻量轮预算。deepseek-replay-retention.timer 只安装、不启用。
 
-3. 准备环境文件（权限 600）：
+### 6.2 手动回滚当前流水线
 
-   ```bash
-   sudo install -m 0600 -o root -g root /dev/null /opt/deepseek-watch/env
-   ```
+依次停止 deepseek-pipeline.timer、deepseek-pipeline-full.timer、deepseek-pipeline-daily.timer、deepseek-judge.timer、deepseek-replay-retention.timer；
+并用 deepseek-pipeline/tools/ 下的脚本回滚。
 
-   常用变量：
+### 6.3 其它
 
-   ```bash
-   DEEPSEEK_API_KEY=        # 可选：API 指纹 / 余额探测
-   SMTP_USER=               # 可选：邮件通知
-   SMTP_PASS=
-   SMTP_HOST=
-   INGEST_URL=https://<你的域名>/internal/ingest
-   INGEST_TOKEN=<与 Cloudflare secret 相同>
-   QQ_NOTIFY_ENABLED=0
-   ```
-
-4. 安装并启用 timer：
-
-   ```bash
-   sudo cp deploy/deepseek-webwatch.service deploy/deepseek-webwatch.timer /etc/systemd/system/
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now deepseek-webwatch.timer
-   ```
-
-5. 首次运行建议先 dry-run：
-
-   ```bash
-   python -m webwatch.run --dry-run --no-api
-   python -m watchsite.push --dry-run
-   ```
-
-## 验证
-
-```bash
-systemctl list-timers 'deepseek-*'
-journalctl -u deepseek-webwatch.service -n 50 --no-pager
-```
-
-更完整的站点部署见 [docs/DEPLOY.md](../docs/DEPLOY.md)。
+详见各 unit 文件的注释。

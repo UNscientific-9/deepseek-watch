@@ -1,0 +1,12 @@
+[Unit]
+Description=Run DeepSeek Monitor Archive Watch every 30 minutes
+
+[Timer]
+OnCalendar=*-*-* *:07,37:00
+RandomizedDelaySec=120
+AccuracySec=1min
+Persistent=true
+Unit=deepseek-archive-watch.service
+
+[Install]
+WantedBy=timers.target

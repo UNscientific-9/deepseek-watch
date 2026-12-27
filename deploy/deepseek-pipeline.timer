@@ -1,0 +1,14 @@
+[Unit]
+Description=每 5 分钟调度 DeepSeek 统一流水线轻量轮
+
+[Timer]
+# 与 docwatch-v2 / webwatch（*:0/5）、push（*:2/5）错开，避免同一分钟起两轮抓取。
+OnCalendar=*:4/5
+# 巡检精度要求偏差 ≤1 分钟：不随机抖动，槽位判断保证 295 秒间隔也不跳轮。
+RandomizedDelaySec=0
+AccuracySec=1s
+Persistent=true
+Unit=deepseek-pipeline.service
+
+[Install]
+WantedBy=timers.target

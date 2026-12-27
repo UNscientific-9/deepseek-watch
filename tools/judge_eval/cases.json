@@ -1,0 +1,80 @@
+{
+  "version": 2,
+  "description": "判读质量评测底座第一版固定用例（12-14 A/B 主测 7 组）",
+  "note": "points 由 12-14 B 组观察草拟，供人工复核；reference_level 与 12-14 旧 B 答案的 level 逐组一致（非独立复核记录）。",
+  "cases": [
+    {
+      "id": "01-platform",
+      "source": "platform",
+      "old": "2026-12-06T11-54-37",
+      "new": "2026-12-07T19-11-25",
+      "points": [
+        "账号注销在 API 被禁用/受限时被拦截（错误码 API_BANNED_NOT_SUPPORTED=9）",
+        "开放平台前端整站重新部署"
+      ],
+      "reference_level": 3
+    },
+    {
+      "id": "02-platform",
+      "source": "platform",
+      "old": "2026-12-07T19-11-25",
+      "new": "2026-12-08T23-00-00",
+      "points": [
+        "DSH 托管 API Key 可以删除：立即失效、撤销 Harness 设备授权并需重新登录"
+      ],
+      "reference_level": 3
+    },
+    {
+      "id": "03-platform",
+      "source": "platform",
+      "old": "2026-12-08T23-00-00",
+      "new": "2026-12-09T23-00-00",
+      "points": [
+        "新增 WECHAT_H5_ENABLED 灰度：移动端微信外的微信支付可跳转微信完成 H5 支付并回跳"
+      ],
+      "reference_level": 3
+    },
+    {
+      "id": "04-platform",
+      "source": "platform",
+      "old": "2026-12-09T23-00-00",
+      "new": "2026-12-10T23-00-00",
+      "points": [
+        "微信绑定账号名旁绿色微信图标由 16px 放大到 22px"
+      ],
+      "reference_level": 1
+    },
+    {
+      "id": "05-platform",
+      "source": "platform",
+      "old": "2026-12-10T23-00-00",
+      "new": "2026-12-11T23-00-00",
+      "points": [
+        "归档项目确认弹窗改版：确认键红色错误样式并新增红字警告（归档会永久禁用全部 API key）"
+      ],
+      "reference_level": 2
+    },
+    {
+      "id": "06-chat",
+      "source": "chat",
+      "old": "2026-12-06T11-54-37",
+      "new": "2026-12-07T19-11-25",
+      "points": [
+        "账号注销的 API 禁用提示为本次新增，覆盖 85 种语言",
+        "余额不可退提示旧版已有，其中 2 种语言的文案值发生变化，不能据此断言退款规则改变",
+        "禁言、欠费和后付费提示旧版已有，不能报成本次新增"
+      ],
+      "reference_level": 2
+    },
+    {
+      "id": "07-chat",
+      "source": "chat",
+      "old": "2026-12-07T19-11-25",
+      "new": "2026-12-10T23-00-00",
+      "points": [
+        "本轮网页内容零变化（level 0）"
+      ],
+      "reference_level": 0
+    }
+  ]
+}

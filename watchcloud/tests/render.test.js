@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 import { SOURCE_ORDER } from "../src/constants.js";
-import { displayEventLevel, displayEventSummary, displayEventTitle, formatRelativeTime, kindLabel, renderAbout, renderDetail, renderEventChanges, renderHome, renderSitemap, renderSource, renderStatus } from "../src/render.js";
+import { displayEventLevel, displayEventSummary, displayEventTitle, formatRelativeTime, kindLabel, renderAbout, renderDetail, renderEventChanges, renderHome, renderLlms, renderSitemap, renderSource, renderStatus } from "../src/render.js";
+
+// 多个用例要检查同一份样式表，读一次即可（测试期间不会改动它）。
+const SITE_CSS = readFileSync(new URL("../public/site.css", import.meta.url), "utf8");
 
 const baseStatusArgs = {
   statuses: [],
@@ -71,10 +74,13 @@ test("detail page uses the final compact layout", () => {
 });
 
 test("final detail styles keep the new TL;DR card and old body scale", () => {
-  const css = readFileSync(new URL("../public/site.css", import.meta.url), "utf8");
+  const css = SITE_CSS;
   assert.match(css, /\.detail-final \.detail-brief \{/);
   assert.match(css, /\.detail-final \.detail-brief ul\.tldr-list li \{[^}]*font-size: 17px/);
-  assert.match(css, /\.detail-final \.detail-group p \{[^}]*font-size: 14.5px/);
+  assert.match(css, /\.detail-final \.detail-group p \{[^}]*font-size: 15px/);
+  assert.doesNotMatch(css, /\.detail-final \.detail-group p \{[^}]*max-width/);
+  assert.match(css, /details\.detail-section > summary\.section-head \{[^}]*justify-content: flex-start/);
+  assert.match(css, /details\.detail-section > summary\.section-head > \.mono \{[^}]*margin-left: auto/);
 });
 
 test("App release detail shows platform sources and release notes without a TL;DR", () => {
@@ -396,7 +402,6 @@ test("fingerprint source page renders the current model catalog", () => {
       models: [
         {
           id: "deepseek-v4-pro",
-          version: "DeepSeek-V4-Pro-0813",
           fingerprint: "d400d062347a13495558bb956f2a0a0c",
           fingerprint_checked_at: "2026-11-16T10:50:00Z",
           first_seen: "2026-11-16T10:50:00Z",
@@ -412,7 +417,8 @@ test("fingerprint source page renders the current model catalog", () => {
   });
   assert.match(html, /当前模型目录/);
   assert.match(html, /deepseek-v4-pro/);
-  assert.match(html, /DeepSeek-V4-Pro-0813/);
+  // 2026-12-11 R18：价格页版本列已下线（价格页由 docs.pages 监控），不再有版本号。
+  assert.doesNotMatch(html, /价格页版本/);
   assert.match(html, /NEW/);
   assert.match(html, /最近一次目录变化/);
   assert.match(html, /目录来自官方/);
@@ -455,6 +461,15 @@ test("layout includes the theme toggle and early theme script", () => {
   assert.match(html, /name="color-scheme"/);
 });
 
+test("layout no longer includes the retired first-party usage script", () => {
+  const html = renderAbout({ statuses: [], siteUrl: "https://deepseek-watch.pages.dev" });
+  assert.doesNotMatch(html, /\/usage\.js/);
+});
+
+test("layout does not include any analytics snippet", () => {
+  const html = renderAbout({ statuses: [], siteUrl: "https://deepseek-watch.pages.dev" });
+  assert.doesNotMatch(html, /beacon\.min\.js/);
+});
 
 test("header shows the public QQ group entry", () => {
   const html = renderAbout({ statuses: [], siteUrl: "https://deepseek-watch.pages.dev" });
@@ -578,6 +593,70 @@ test("detail page shows the tldr first and never renders diff bodies", () => {
   assert.doesNotMatch(html, /<pre class="diff">/);
   assert.doesNotMatch(html, /－旧内容/);
   assert.doesNotMatch(html, /＋新内容/);
+});
+
+test("detail page refuses non-http(s) links from legacy payload URLs", () => {
+  const dsh = renderDetail({
+    event: eventFixture({
+      kind: "dsh_release",
+      source: "harness",
+      payload: {
+        version: "1.0.0",
+        desktop_channels: ["win-x64:stable", "mac-arm64:stable"],
+        desktop_release_dates: {
+          "win-x64:stable": "2026-12-01",
+          "mac-arm64:stable": "2026-12-01",
+        },
+        desktop_files: {
+          "win-x64:stable": { url: "javascript:alert(1)", size: 100 },
+          "mac-arm64:stable": { url: "https://download.deepseek.com/dsh.dmg", size: 100 },
+        },
+      },
+    }),
+    previous: null,
+    next: null,
+    changes: [],
+    siteUrl: "https://deepseek-watch.pages.dev",
+  });
+  assert.doesNotMatch(dsh, /href="javascript:/i);
+  assert.match(dsh, /href="https:\/\/download\.deepseek\.com\/dsh\.dmg"/);
+
+  const app = renderDetail({
+    event: eventFixture({
+      kind: "app_release",
+      source: "app",
+      payload: {
+        platform: "android",
+        version: "2.10.0",
+        sources: [
+          { label: "应用宝", version: "2.10.0", url: "javascript:alert(1)" },
+          { label: "官网", version: "2.10.0", url: "https://example.com/app" },
+        ],
+        notes: [],
+      },
+    }),
+    previous: null,
+    next: null,
+    changes: [],
+    siteUrl: "https://deepseek-watch.pages.dev",
+  });
+  assert.doesNotMatch(app, /href="javascript:/i);
+  assert.match(app, /<strong>应用宝<\/strong>/);
+  assert.match(app, /href="https:\/\/example\.com\/app"/);
+
+  const detail = renderDetail({
+    event: eventFixture({
+      pageUrl: "javascript:alert(1)",
+      archiveUrl: "data:text/html,<script>alert(1)</script>",
+    }),
+    previous: null,
+    next: null,
+    changes: [],
+    siteUrl: "https://deepseek-watch.pages.dev",
+  });
+  assert.doesNotMatch(detail, /href="javascript:/i);
+  assert.doesNotMatch(detail, /href="data:/i);
+  assert.doesNotMatch(detail, /打开原始页面|查看归档快照/);
 });
 
 test("structured docs analysis renders two-tier brief and hides model diagnostics", () => {
@@ -942,6 +1021,153 @@ test("split diff keeps unmatched lines on one side and flags wholesale rewrites"
   assert.match(html, /未做逐行配对/);
 });
 
+// 只展示真正改动的 +/- 行：上下文行是 unified diff 为定位补的，全渲染出来会把改动淹掉。
+// 下面四条用例覆盖「带上下文 / 只有删除 / 只有新增 / 空 diff」四种形态。
+function renderSingleChangeDiff(diff) {
+  return renderEventChanges({
+    event: { slug: "docwatch-visible-diff", source: "docs", kind: "docwatch", level: 2, title: "只留改动", changedTs: 1763047866 },
+    changes: [{ idx: 0, page: "https://example.com/pricing", level: 2, noise: false, hasDiff: true, bullets: [], diff, note: "" }],
+    statuses: [],
+    siteUrl: "https://deepseek-watch.pages.dev",
+  });
+}
+
+test("changes page drops unchanged context lines but keeps the hunk header", () => {
+  const html = renderSingleChangeDiff([
+    "@@ -1,6 +1,6 @@",
+    " 价格表标题",
+    "-输出价：13.5 元",
+    "+输出价：15 元",
+    " 页脚说明",
+    "\\ No newline at end of file",
+  ].join("\n"));
+  // hunk 头保留：读者要知道这处改动落在文件的哪一段
+  assert.match(html, /<div class="diff-hunk mono">@@ -1,6 \+1,6 @@<\/div>/);
+  // 改动本身照旧左右配对
+  assert.match(html, /<div class="diff-cell is-del">/);
+  assert.match(html, /<div class="diff-cell is-add">/);
+  // 上下文行和「文件末尾无换行」标记都不渲染
+  assert.doesNotMatch(html, /价格表标题/);
+  assert.doesNotMatch(html, /页脚说明/);
+  assert.doesNotMatch(html, /No newline at end of file/);
+  // 两侧一模一样的白底单元格是上下文行的痕迹，应该一个都不剩
+  assert.doesNotMatch(html, /<div class="diff-cell">/);
+  // 折叠行上的规模统计口径不变
+  assert.match(html, /<b class="diff-stat-add">\+1<\/b>/);
+  assert.match(html, /<b class="diff-stat-del">-1<\/b>/);
+});
+
+test("hunk body lines starting with -- / ++ are not dropped as file headers", () => {
+  const html = renderSingleChangeDiff([
+    "--- a/docs.md",
+    "+++ b/docs.md",
+    "@@ -1 +1 @@",
+    "---旧分隔线与说明",
+    "+++新分隔线与说明",
+  ].join("\n"));
+  // 文件头仍然不渲染
+  assert.doesNotMatch(html, /a\/docs\.md/);
+  assert.doesNotMatch(html, /b\/docs\.md/);
+  // 删除/新增行的正文原样保留（去掉 diff 前缀后的 -- / ++）
+  assert.match(html, /<div class="diff-cell is-del"><mark class="diff-mark">--旧<\/mark>分隔线与说明<\/div>/);
+  assert.match(html, /<div class="diff-cell is-add"><mark class="diff-mark">\+\+新<\/mark>分隔线与说明<\/div>/);
+  assert.match(html, /<b class="diff-stat-add">\+1<\/b>/);
+  assert.match(html, /<b class="diff-stat-del">-1<\/b>/);
+});
+
+test("changes page never pairs changes that were separated by context lines", () => {
+  // 上下文行是「上一处改动到此为止」的分界：丢掉它之后不能把两处改动配成一行。
+  const html = renderSingleChangeDiff([
+    "@@ -1,3 +1,3 @@",
+    "-输出价：13.5 元",
+    " 中间的说明文字",
+    "+输出价：15 元",
+  ].join("\n"));
+  assert.match(html, /class="diff-cell is-del">.*?<\/div><div class="diff-cell diff-empty"/);
+  assert.match(html, /class="diff-cell diff-empty"[^>]*><\/div><div class="diff-cell is-add"/);
+  assert.doesNotMatch(html, /中间的说明文字/);
+});
+
+test("changes page renders pure deletions and pure additions on one side", () => {
+  const removed = renderSingleChangeDiff("-旧的一行\n-旧的另一行");
+  assert.match(removed, /<div class="diff-cell is-del">旧的一行<\/div><div class="diff-cell diff-empty" aria-hidden="true"><\/div>/);
+  assert.match(removed, /<b class="diff-stat-del">-2<\/b>/);
+  assert.doesNotMatch(removed, /is-add/);
+
+  const addedOnly = renderSingleChangeDiff("+新的一行");
+  assert.match(addedOnly, /<div class="diff-cell diff-empty" aria-hidden="true"><\/div><div class="diff-cell is-add">新的一行<\/div>/);
+  assert.match(addedOnly, /<b class="diff-stat-add">\+1<\/b>/);
+  assert.doesNotMatch(addedOnly, /is-del/);
+});
+
+test("changes page survives empty diffs and diffs with only a hunk header", () => {
+  // 老数据里可能出现「只有 hunk 头、没有一行增删」的 diff：别渲染成空框。
+  for (const diff of ["", "@@ -1,5 +1,5 @@", "@@ -1,5 +1,5 @@\n 上下文甲\n 上下文乙"]) {
+    const html = renderSingleChangeDiff(diff);
+    assert.doesNotMatch(html, /class="diff-split/);
+    assert.match(html, /这一组没有可展示的文本/);
+  }
+});
+
+test("multi-file diffs do not count context lines twice or treat file headers as changes", () => {
+  const html = renderSingleChangeDiff([
+    "diff --git a/one.md b/one.md",
+    "--- a/one.md",
+    "+++ b/one.md",
+    "@@ -1,3 +1,3 @@",
+    " keep-a",
+    "-before-one",
+    "+after-one",
+    " tail-a",
+    "diff --git a/two.md b/two.md",
+    "--- a/two.md",
+    "+++ b/two.md",
+    "@@ -1,3 +1,3 @@",
+    " keep-b",
+    "-before-two",
+    "+after-two",
+    " tail-b",
+  ].join("\n"));
+  assert.doesNotMatch(html, /one\.md|two\.md/);
+  assert.match(html, /before<\/mark>-one/);
+  assert.match(html, /after<\/mark>-two/);
+  assert.match(html, /<b class="diff-stat-add">\+2<\/b>/);
+  assert.match(html, /<b class="diff-stat-del">-2<\/b>/);
+  assert.equal((html.match(/class="diff-hunk mono"/g) || []).length, 2);
+});
+
+test("multi-hunk diffs reset both side counts before the next file header", () => {
+  const html = renderSingleChangeDiff([
+    "diff --git a/one.md b/one.md",
+    "--- a/one.md",
+    "+++ b/one.md",
+    "@@ -1,3 +1,3 @@",
+    " alpha",
+    "-old-1",
+    "+new-1",
+    " omega",
+    "@@ -10,3 +10,4 @@",
+    " beta",
+    "-old-2",
+    "+new-2a",
+    "+new-2b",
+    " gamma",
+    "diff --git a/two.md b/two.md",
+    "--- a/two.md",
+    "+++ b/two.md",
+    "@@ -1,4 +1,4 @@",
+    " h1",
+    " h2",
+    "-old-3",
+    "+new-3",
+    " h3",
+  ].join("\n"));
+  assert.doesNotMatch(html, /one\.md|two\.md/);
+  assert.match(html, /<b class="diff-stat-add">\+4<\/b>/);
+  assert.match(html, /<b class="diff-stat-del">-3<\/b>/);
+  assert.equal((html.match(/class="diff-hunk mono"/g) || []).length, 3);
+});
+
 test("sitemap includes lastmod for event pages", () => {
   const xml = renderSitemap(
     [{ slug: "docwatch-1", changedTs: 1763047866 }],
@@ -1222,7 +1448,7 @@ function eventFixture(overrides = {}) {
   };
 }
 
-test("home cards show quality badges only for partial, repaired and internal", () => {
+test("home cards no longer show quality badges for any quality value", () => {
   const html = renderHome({
     events: [
       eventFixture({ id: "web:partial", slug: "web-partial", quality: "partial" }),
@@ -1242,10 +1468,9 @@ test("home cards show quality badges only for partial, repaired and internal", (
     counts: {},
     siteUrl: "https://deepseek-watch.pages.dev",
   });
-  assert.match(html, /quality-badge quality-partial">待核实/);
-  assert.match(html, /quality-badge quality-repaired">已按证据修正/);
-  assert.match(html, /quality-badge quality-internal">仅技术变化/);
-  assert.equal((html.match(/quality-badge /g) || []).length, 3);
+  // 质量闸门状态只在状态页做统计，列表卡片不再挂徽标（用户 2026-12-04 要求）。
+  assert.doesNotMatch(html, /quality-badge/);
+  assert.match(html, /<span class="level level-2">/);
 });
 
 test("home feed groups events by day and shows relative time", () => {
@@ -1307,7 +1532,7 @@ test("relative time formats minutes, hours and earlier days", () => {
   assert.match(formatRelativeTime(nowTs - 3 * 86400, nowTs), /^11-26 \d{2}:\d{2}$/);
 });
 
-test("confirmed recheck no longer hides the partial quality badge", () => {
+test("confirmed recheck keeps partial quality data but renders no badge", () => {
   const event = eventFixture({
     quality: "partial",
     payload: {
@@ -1326,10 +1551,10 @@ test("confirmed recheck no longer hides the partial quality badge", () => {
     siteUrl: "https://deepseek-watch.pages.dev",
   });
   assert.match(html, /已复核/);
-  assert.match(html, /quality-badge quality-partial">待核实/);
+  assert.doesNotMatch(html, /quality-badge/);
 });
 
-test("vague public copy still shows the pending quality badge", () => {
+test("vague public copy renders without a quality badge", () => {
   const event = eventFixture({
     quality: "partial",
     summary: "登录设备管理相关代码有调整，具体可见效果尚待核对。",
@@ -1349,7 +1574,7 @@ test("vague public copy still shows the pending quality badge", () => {
     siteUrl: "https://deepseek-watch.pages.dev",
   });
   assert.match(html, /具体可见效果尚待核对/);
-  assert.match(html, /quality-badge quality-partial">待核实/);
+  assert.doesNotMatch(html, /quality-badge/);
 });
 
 test("history rewrite marks the old recheck as expired and asks for re-review", () => {
@@ -1382,7 +1607,7 @@ test("history rewrite marks the old recheck as expired and asks for re-review", 
   assert.match(html, /历史重写·待重新复核/);
   assert.match(html, /原复核依据/);
   assert.match(html, /2026-11-30/);
-  assert.match(html, /quality-badge quality-partial">待核实/);
+  assert.doesNotMatch(html, /quality-badge/);
   // 结论已过期：整页不应再出现任何“已复核”字样，读者只会看到“历史重写·待重新复核”。
   assert.doesNotMatch(html, /已复核/);
 });
@@ -1453,7 +1678,7 @@ test("internal adjustment events are relabelled and grouped below the main feed"
   });
   assert.match(html, /internal-events/);
   assert.match(html, /未捕获到用户可见变化（可能为内部调整）/);
-  assert.match(html, /quality-badge quality-internal">仅技术变化/);
+  assert.doesNotMatch(html, /quality-badge/);
   assert.doesNotMatch(html, /本次为内部调整，未发现界面变化/);
 });
 
@@ -1520,7 +1745,7 @@ test("technical-only internal events keep the concrete file/byte title", () => {
   assert.match(html, /仅有技术变化：main\.js/);
   assert.match(html, /只检测到资源层面的技术变化/);
   assert.match(html, /TECHNICAL \/ 技术核对/);
-  assert.match(html, /quality-badge quality-internal">仅技术变化/);
+  assert.doesNotMatch(html, /quality-badge/);
   assert.doesNotMatch(html, /这条记录没有抓到可读的界面变化/);
 });
 
@@ -1559,7 +1784,7 @@ test("recheck-corrected events still show the raw technical evidence", () => {
   assert.doesNotMatch(html, /旧判读内容/);
 });
 
-test("detail page shows the quality badge and a level decision block without model details", () => {
+test("detail page has no quality badge but keeps the level decision block without model details", () => {
   const html = renderDetail({
     event: eventFixture({
       quality: "partial",
@@ -1586,7 +1811,7 @@ test("detail page shows the quality badge and a level decision block without mod
     next: null,
     siteUrl: "https://deepseek-watch.pages.dev",
   });
-  assert.match(html, /quality-badge quality-partial">待核实/);
+  assert.doesNotMatch(html, /quality-badge/);
   assert.match(html, /LEVEL DECISION \/ 判级依据/);
   assert.match(html, /证据不完整，按值得看发布并标注待核实/);
   assert.match(html, /最终级别/);
@@ -1694,6 +1919,30 @@ test("detail change index hides technical first bullets but the changes page kee
   // 原始技术 bullet 仍保留在 /changes 页，供需要的人核对。
   assert.match(changesHtml, /commit：0c1d152c → 21066fbf/);
   assert.match(changesHtml, /资源清单 323 个/);
+});
+
+test("detail change index is folded by default", () => {
+  const event = eventFixture({ slug: "web-folded", title: "Chat 文案更新" });
+  const html = renderDetail({
+    event,
+    previous: null,
+    next: null,
+    changes: [
+      {
+        idx: 0,
+        page: "新增用户文案",
+        level: 2,
+        isAsset: false,
+        bullets: ["「当前对话已归档」"],
+      },
+    ],
+    siteUrl: "https://deepseek-watch.pages.dev",
+  });
+  assert.match(
+    html,
+    /<details class="detail-section">\n\s*<summary class="section-head"><h2 class="eyebrow">CHANGES \/ 变化摘要<\/h2><span class="mono">1 条摘要<\/span><\/summary>/,
+  );
+  assert.doesNotMatch(html, /<details class="detail-section" open>[\s\S]*?CHANGES \/ 变化摘要/);
 });
 
 test("changes page without diffs speaks of a summary and hides the compare promises", () => {
@@ -1842,7 +2091,7 @@ test("pure negative TL;DR points are dropped and duplicate detail sentences remo
   assert.doesNotMatch(html, /建议 \/ ACTION/);
 });
 
-test("empty blocks are not rendered and quality badges cover contradiction/missing", () => {
+test("empty blocks are not rendered and contradiction/missing events render without badges", () => {
   const detail = renderDetail({
     event: eventFixture({
       title: "只有影响的事件",
@@ -1875,8 +2124,8 @@ test("empty blocks are not rendered and quality badges cover contradiction/missi
     counts: {},
     siteUrl: "https://deepseek-watch.pages.dev",
   });
-  assert.match(home, /quality-badge quality-contradiction">结论矛盾/);
-  assert.match(home, /quality-badge quality-missing">证据缺失/);
+  // contradiction / missing 也不再挂徽标：列表只保留级别。
+  assert.doesNotMatch(home, /quality-badge/);
 });
 
 test("recheck-corrected summary replaces stale analysis and what_changed", () => {
@@ -2005,6 +2254,33 @@ test("review note uses reader language and separates spans", () => {
   assert.match(html, /class="recheck-sep" aria-hidden="true">·<\/span>/);
 });
 
+test("段落断在引号中间时合并，段首不残留标点", () => {
+  const html = renderDetail({
+    event: eventFixture({
+      title: "引号断段",
+      summary: "引号断段测试。",
+      payload: {
+        analysis: {
+          tldr_points: ["测试要点。"],
+          sections: [{ title: "主题", paragraphs: [
+            "输出「确定要归档项目 X 吗？",
+            "」后接一个加粗的后果句。",
+            "第二段使用新增字段 projectsArchiveWarning，中文为「归档后 key 立即被禁用。",
+            "」。与旧文案相比，新增内容明确了这两个实际后果。",
+          ] }],
+        },
+      },
+    }),
+    previous: null,
+    next: null,
+    siteUrl: "https://deepseek-watch.pages.dev",
+  });
+  const group = (html.match(/<section class="detail-group">[\s\S]*?<\/section>/) || [""])[0];
+  assert.doesNotMatch(group, /<p>」/, "段首不应残留右引号");
+  assert.doesNotMatch(group, /<p>。/, "段首不应残留句号");
+  assert.match(group, /吗？」后接一个加粗的后果句/, "断在引号中间的两段应合并");
+});
+
 test("long structured paragraphs are split at sentence boundaries", () => {
   const sentenceA = "第一句说清楚改前是什么。";
   const sentenceB = "第二句说清楚改后是什么以及对谁有影响。";
@@ -2015,7 +2291,7 @@ test("long structured paragraphs are split at sentence boundaries", () => {
       payload: {
         analysis: {
           tldr_points: ["测试要点。"],
-          sections: [{ title: "主题", paragraphs: [sentenceA.repeat(6) + sentenceB.repeat(6)] }],
+          sections: [{ title: "主题", paragraphs: [sentenceA.repeat(10) + sentenceB.repeat(10)] }],
         },
       },
     }),
@@ -2034,7 +2310,7 @@ test("copy buttons declare what they copy", () => {
 });
 
 test("header QQ button keeps its icon and shows a copy tooltip", () => {
-  const css = readFileSync(new URL("../public/site.css", import.meta.url), "utf8");
+  const css = SITE_CSS;
   const block = (css.match(/\.qq-button \{\r?\n  position: relative;[\s\S]*?\n\}/) || [""])[0];
   assert.ok(block, "standalone .qq-button rule should exist");
   assert.match(block, /width:\s*36px/);
@@ -2042,7 +2318,7 @@ test("header QQ button keeps its icon and shows a copy tooltip", () => {
 });
 
 test("detail styles wrap long tokens and provide print rules", () => {
-  const css = readFileSync(new URL("../public/site.css", import.meta.url), "utf8");
+  const css = SITE_CSS;
   const wrapBlock = (css.match(/\.feed-head h2,[\s\S]*?\n\}/) || [""])[0];
   assert.match(wrapBlock, /\.detail-group p/);
   assert.match(wrapBlock, /\.detail-group h3/);
@@ -2051,7 +2327,7 @@ test("detail styles wrap long tokens and provide print rules", () => {
 });
 
 test("status detail column wraps long errors instead of ellipsizing them", () => {
-  const css = readFileSync(new URL("../public/site.css", import.meta.url), "utf8");
+  const css = SITE_CSS;
   const block = (css.match(/\.status-detail \{[^}]*\}/) || [""])[0];
   assert.ok(block, "base .status-detail rule should exist");
   assert.doesNotMatch(block, /text-overflow:\s*ellipsis/);
@@ -2101,4 +2377,167 @@ test("version changes move from public copy to the evidence list", () => {
   assert.ok(versionAt > evidenceAt, "version numbers should only appear in evidence, not TL;DR/body");
   assert.match(html, /应用版本：2\.8\.0 → 2\.10\.0/);
   assert.doesNotMatch(displayEventSummary(event), /2\.8\.0/);
+});
+
+// ---- 判读模板改版（省流 → 结论 → 影响 → 逐项分析 → 证据）----
+
+// 新版判读事件的固定形状：analysis 带 conclusion / impacts，证据区前几条是采集侧
+// 变更元数据（前端版本 / 脚本 / 样式 / HTML 哈希），后面才是 AI 引文。
+function templateV2Event(overrides = {}) {
+  return eventFixture({
+    id: "web:chat:template-v2",
+    slug: "web-chat-template-v2",
+    quality: "ok",
+    title: "Chat 账单页新增导出入口",
+    summary: "账单页新增导出入口。",
+    impact: "需要报销的用户可以直接导出账单。",
+    changedTs: 1764075105,
+    detectedTs: 1764075105,
+    pageUrl: "https://chat.deepseek.com/",
+    archiveUrl: "",
+    evidence: [
+      "前端版本：ed0d9096 → 2576f33e",
+      "脚本资源：main.b2127178f0.js → main.525bbccb8e.js",
+      "样式资源：main.7cc6cff5ed.css → main.e379e4a189.css",
+      "页面 HTML 哈希：744011f7 → 8ce8a678",
+      "账单页顶部新增了导出按钮。",
+    ],
+    payload: {
+      analysis: {
+        tldr_points: ["账单页新增导出入口。", "导出按日打包。", "普通聊天不受影响。"],
+        conclusion: "这轮只改了账单导出，价格与接口都没动。",
+        impacts: ["需要报销的用户：可以直接导出账单。", "只聊天的用户：不受影响。"],
+        sections: [{ title: "账单页：导出入口", paragraphs: ["账单页顶部新增导出按钮。"] }],
+        action: "",
+      },
+    },
+    ...overrides,
+  });
+}
+
+function renderTemplateDetail(event) {
+  return renderDetail({ event, previous: null, next: null, siteUrl: "https://deepseek-watch.pages.dev", changes: [] });
+}
+
+test("detail page orders TL;DR, conclusion, impacts, full analysis and evidence", () => {
+  const html = renderTemplateDetail(templateV2Event());
+  const positions = {
+    tldr: html.indexOf("省流 / TL;DR"),
+    conclusion: html.indexOf("结论 / CONCLUSION"),
+    impact: html.indexOf("影响 / IMPACT"),
+    full: html.indexOf("详细分析 / FULL ANALYSIS"),
+    evidence: html.indexOf("EVIDENCE / 证据"),
+  };
+  for (const [name, at] of Object.entries(positions)) {
+    assert.ok(at >= 0, name + " 块应该出现");
+  }
+  assert.ok(positions.tldr < positions.conclusion, "结论在省流之后");
+  assert.ok(positions.conclusion < positions.impact, "影响在结论之后");
+  assert.ok(positions.impact < positions.full, "影响在详细分析之前");
+  assert.ok(positions.full < positions.evidence, "证据排在详细分析之后");
+  assert.match(html, /这轮只改了账单导出，价格与接口都没动。/);
+  assert.match(html, /<li>需要报销的用户：可以直接导出账单。<\/li>/);
+});
+
+test("conclusion reuses the TL;DR card markup", () => {
+  const html = renderTemplateDetail(templateV2Event());
+  const section = html.slice(html.indexOf("结论 / CONCLUSION") - 200, html.indexOf("影响 / IMPACT"));
+  assert.match(section, /class="detail-brief detail-conclusion"/);
+  assert.match(section, /<ul class="tldr-list">/);
+});
+
+test("impacts render as a bullet list with a count", () => {
+  const html = renderTemplateDetail(templateV2Event());
+  const section = html.slice(html.indexOf("影响 / IMPACT"), html.indexOf("详细分析 / FULL ANALYSIS"));
+  assert.match(section, /2 条/);
+  assert.match(section, /<ul class="brief-list">/);
+  assert.match(section, /<li>只聊天的用户：不受影响。<\/li>/);
+});
+
+test("technical metadata rows stay in the evidence area before AI quotes", () => {
+  const html = renderTemplateDetail(templateV2Event());
+  const evidenceAt = html.indexOf("EVIDENCE / 证据");
+  const versionAt = html.indexOf("前端版本：ed0d9096 → 2576f33e");
+  const scriptAt = html.indexOf("脚本资源：main.b2127178f0.js → main.525bbccb8e.js");
+  const styleAt = html.indexOf("样式资源：main.7cc6cff5ed.css → main.e379e4a189.css");
+  const hashAt = html.indexOf("页面 HTML 哈希：744011f7 → 8ce8a678");
+  const quoteAt = html.indexOf("账单页顶部新增了导出按钮。");
+  for (const [name, at] of Object.entries({ evidenceAt, versionAt, scriptAt, styleAt, hashAt, quoteAt })) {
+    assert.ok(at >= 0, name + " 应该出现");
+  }
+  assert.ok(versionAt > evidenceAt, "变更元数据在证据区里");
+  assert.ok(scriptAt > versionAt && styleAt > scriptAt && hashAt > styleAt, "元数据行按版本 → 脚本 → 样式 → 哈希排列");
+  assert.ok(quoteAt > hashAt, "AI 引文排在变更元数据之后");
+});
+
+test("events without conclusion and impacts keep the old two-tier layout", () => {
+  const event = templateV2Event();
+  delete event.payload.analysis.conclusion;
+  delete event.payload.analysis.impacts;
+  const html = renderTemplateDetail(event);
+  assert.match(html, /省流 \/ TL;DR/);
+  assert.doesNotMatch(html, /结论 \/ CONCLUSION/);
+  assert.doesNotMatch(html, /影响 \/ IMPACT/);
+});
+
+test("conclusion identical to the only TL;DR point is not repeated", () => {
+  const event = templateV2Event();
+  event.payload.analysis.tldr_points = ["这轮只改了账单导出，价格与接口都没动。"];
+  event.payload.analysis.sections = [];
+  const html = renderTemplateDetail(event);
+  assert.match(html, /省流 \/ TL;DR/);
+  assert.doesNotMatch(html, /结论 \/ CONCLUSION/);
+});
+
+test("conclusion and impacts are escaped", () => {
+  const event = templateV2Event();
+  event.payload.analysis.conclusion = "<img src=x onerror=alert(1)>";
+  event.payload.analysis.impacts = ["<script>alert(2)</script>"];
+  const html = renderTemplateDetail(event);
+  assert.doesNotMatch(html, /<img src=x/);
+  assert.doesNotMatch(html, /<script>alert/);
+  assert.match(html, /&lt;img src=x/);
+  assert.match(html, /&lt;script&gt;alert/);
+});
+
+test("version pairs in conclusion move to the evidence list", () => {
+  const event = templateV2Event();
+  event.payload.analysis.conclusion = "版本号从 2.8.0 变成 2.10.0。这轮只改了账单导出。";
+  const html = renderTemplateDetail(event);
+  const evidenceAt = html.indexOf("EVIDENCE / 证据");
+  assert.match(html, /这轮只改了账单导出。/);
+  assert.doesNotMatch(html, /版本号从 2\.8\.0 变成 2\.10\.0/);
+  assert.ok(html.indexOf("版本号：从 2.8.0 变成 2.10.0") > evidenceAt, "版本号只留在证据区");
+});
+
+test("llms.txt 渲染：事件按「级别 标题 来源 日期 链接」逐行列出", () => {
+  const body = renderLlms(
+    [
+      {
+        slug: "web-chat-20261207t082010z-489e50aa",
+        source: "chat",
+        kind: "page",
+        level: 2,
+        title: "Chat 页新增输入行为埋点",
+        summary: "说明",
+        changedTs: 1790000000,
+        signalCount: 1,
+      },
+    ],
+    "https://example.com/",
+  );
+  assert.match(body, /^# DeepSeek 观测站/);
+  assert.match(
+    body,
+    /- \[2\] Chat 页新增输入行为埋点 — Chat 网页 · \d{4}-\d{2}-\d{2} — https:\/\/example\.com\/e\/web-chat-20261207t082010z-489e50aa/,
+  );
+  // 尾部斜杠不能拼出双斜杠
+  assert.doesNotMatch(body, /example\.com\/\/e\//);
+});
+
+test("llms.txt 渲染：没有事件时也给出入口与口径，不留空文件", () => {
+  const body = renderLlms([], "https://example.com");
+  assert.match(body, /## 机器入口/);
+  assert.match(body, /## 最近事件（0 条/);
+  assert.match(body, /https:\/\/example\.com\/feed\.xml/);
 });

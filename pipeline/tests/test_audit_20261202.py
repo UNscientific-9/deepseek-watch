@@ -6,24 +6,24 @@
 
 from __future__ import annotations
 
-import json
 import os
-import shutil
 import unittest
-from pathlib import Path
 from unittest import mock
 
-from pipeline import (api, compare, config, extract, fetch as fetchmod, judge,
-                      notify, rules, store, validate)
+from pipeline import api, compare, config, extract, fetch as fetchmod, notify, rules, store
+from pipeline.tests.support import cleanup, temp_dir
 from pipeline.tests.test_compare import CompareTestBase, FakeConn, html_response
 from pipeline.tests.test_notify import (CLEAN_ENV, EVENT_ID, FakeMailer, FakeQQ,
                                         make_analysis)
 
-TMP_ROOT = Path(__file__).resolve().parents[2] / ".tmp" / "pipeline-tests"
-
 
 class RebuildVerifyRegressionTests(CompareTestBase):
-    """第 1 条：图片跳过 / 超过上限 / 一个都没核成，仍写「已确认内容一致」。"""
+    """第 1 条：图片跳过 / 超过上限 / 一个都没核成，仍写「已确认内容一致」。
+
+    2026-12-10 起「已确认内容一致」不再是 page_html 上的一个布尔字段，而是改名事实
+    （kind=file_change / action=rename）上的 rebuild 标记：只有每个改名文件都真的
+    抓回来逐字节比过，rebuild 才为 True；核不上就只写「仅资源文件名」。
+    """
 
     SITEMAP = '<urlset><url><loc>https://api-docs.deepseek.com/a/</loc></url></urlset>'
     BASE = "https://api-docs.deepseek.com/zh-cn/assets/img/logo."
@@ -36,6 +36,11 @@ class RebuildVerifyRegressionTests(CompareTestBase):
     def _xml(self):
         return html_response(self.SITEMAP, headers={"Content-Type": "application/xml"})
 
+    @staticmethod
+    def _renames(outcome: compare.Outcome) -> list[dict]:
+        return [s for s in outcome.signals
+                if s.get("kind") == "file_change" and s.get("action") == "rename"]
+
     def test_image_only_rebuild_is_not_claimed_verified(self) -> None:
         task = self.docs_task()
         self.run_task(task, [self._xml(),
@@ -43,77 +48,64 @@ class RebuildVerifyRegressionTests(CompareTestBase):
         first = self.run_task(task, [self._xml(),
                                      html_response(self._page([self.BASE + "9ab31f02.png"])),
                                      FakeConn(body=b"PNG-SAME")])
-        html_first = [s for s in first.signals if s.get("kind") == "page_html"][0]
-        self.assertFalse(html_first["content_verified"],
+        renames = self._renames(first)
+        self.assertEqual(len(renames), 1, first.signals)
+        self.assertFalse(renames[0].get("rebuild"),
                          "第一次见图片没有上一版可比，不能写「已确认内容一致」")
-        self.assertEqual(rules.signal_level(html_first)[0], 1)
+        self.assertEqual(renames[0]["renamed_count"], 1)
 
         second = self.run_task(task, [self._xml(),
                                       html_response(self._page([self.BASE + "77aa88bb.png"])),
                                       FakeConn(body=b"PNG-SAME")])
-        html_second = [s for s in second.signals if s.get("kind") == "page_html"][0]
-        self.assertTrue(html_second["content_verified"], "图片字节一致可以判纯重建")
-        self.assertEqual(rules.signal_level(html_second)[0], 0)
+        renames = self._renames(second)
+        self.assertEqual(len(renames), 1, second.signals)
+        self.assertTrue(renames[0]["rebuild"], "图片字节一致可以判纯重建")
+        self.assertEqual(renames[0]["renamed"],
+                         ["logo.9ab31f02.png → logo.77aa88bb.png"])
 
     def test_more_than_verify_limit_is_not_claimed_verified(self) -> None:
         task = self.docs_task()
         base = "https://api-docs.deepseek.com/zh-cn/assets/js/chunk"
-        old_refs = [base + str(index) + ".0c15113f.js" for index in range(9)]
-        new_refs = [base + str(index) + ".9ab31f02.js" for index in range(9)]
+        count = compare._MAX_VERIFY_FILES + 1
+        old_refs = [base + str(index) + ".0c15113f.js" for index in range(count)]
         page = ("<html><body><p>正文内容足够长足够长足够长足够长足够长。</p>"
                 + "".join('<script src="' + ref + '"></script>' for ref in old_refs)
                 + "</body></html>")
         self.run_task(task, [self._xml(), html_response(page)])
-        responses = [self._xml(), html_response(
-            page.replace("0c15113f", "9ab31f02"))]
-        responses.extend(FakeConn(body=b'var a="same";') for _ in range(8))
+        responses = [self._xml(), html_response(page.replace("0c15113f", "9ab31f02"))]
+        responses.extend(FakeConn(body=b'var a="same";')
+                         for _ in range(compare._MAX_VERIFY_FILES))
         outcome = self.run_task(task, responses)
-        html_signal = [s for s in outcome.signals if s.get("kind") == "page_html"][0]
-        self.assertFalse(html_signal["content_verified"],
-                         "9 个文件只核了前 8 个，不能声称全部一致")
-        self.assertEqual(rules.signal_level(html_signal)[0], 1)
-
-
-class JudgeMergeRegressionTests(unittest.TestCase):
-    """第 2 条：多片省流合并后超过 20 条，校验永远不过，事件永久卡在待判读。"""
-
-    @staticmethod
-    def _answer(points: list[str]) -> dict:
-        return {
-            "level": 2,
-            "summary_points": points,
-            "analysis": {"sections": [{"title": "主题", "text": "正文"}]},
-            "impact": "影响",
-            "advice": "建议",
-            "evidence": [{"claim": "结论", "quote": "原文", "locator": "signal:0"}],
-            "no_change_check": {"answer": "本轮有变化", "basis": ["signal:0"]},
-            "major_topic": {"hit": False, "kind": "none", "why": "不涉及"},
-        }
-
-    def test_merged_summary_points_fit_validate_limit(self) -> None:
-        first = self._answer(["第一片要点第 %02d 条" % index for index in range(20)])
-        second = self._answer(["第二片要点第 %02d 条" % index for index in range(20)])
-        merged = judge.merge_answers([first, second])
-        self.assertLessEqual(len(merged["summary_points"]), validate.SUMMARY_MAX_COUNT)
-        reasons = validate.validate(merged, package={"signals": []}, rule_level=2)
-        self.assertFalse([item for item in reasons if "省流条数" in item])
+        # 超过核对上限 = 有一批文件根本没核对：本轮必须有一条 TRUNCATED 结果，
+        # 而不是只写一句 note 就宣布「完整」。
+        truncated = [r for r in outcome.results if r.status == compare.STATUS_TRUNCATED]
+        self.assertEqual([r.key for r in truncated], ["rebuild#verify"], outcome.results)
+        self.assertFalse(outcome.complete,
+                         "还有文件没核对，本轮不能判「完整」")
+        renames = self._renames(outcome)
+        self.assertEqual(len(renames), 1, outcome.signals)
+        self.assertFalse(renames[0].get("rebuild"),
+                         str(count) + " 个文件只核了前 "
+                         + str(compare._MAX_VERIFY_FILES) + " 个，不能声称全部一致")
+        self.assertEqual(renames[0]["renamed_count"], count,
+                         "只核了一部分，但改名总数必须保留")
 
 
 class PendingAssetRegressionTests(CompareTestBase):
     """第 3 条：新资源首次下载失败，页面 304 后永远不再重试。"""
 
-    PAGE = ('<html><body><script src="https://chat.deepseek.com/a.11111111.js">'
+    PAGE = ('<html><body><script src="https://chat.deepseek.com/main.11111111.js">'
             '</script>{extra}</body></html>')
 
     def test_new_asset_failure_is_retried_after_304(self) -> None:
         task = config.task("chat.page")
         self.run_task(task, [html_response(self.PAGE.format(extra="")),
                              FakeConn(body=b"var a=1;")])
+        new_js = "https://chat.deepseek.com/b.22222222.js"
         failed = self.run_task(task, [
-            html_response(self.PAGE.format(
-                extra='<script src="https://chat.deepseek.com/b.22222222.js"></script>')),
+            html_response(self.PAGE.format(extra='<script src="' + new_js + '"></script>')),
             FakeConn(body=b"var a=1;"),
-            fetchmod.FetchError("https://chat.deepseek.com/b.22222222.js", "timeout"),
+            fetchmod.FetchError(new_js, "timeout"),
         ])
         self.assertEqual(failed.count(compare.STATUS_FETCH_FAILED), 1)
         retried = self.run_task(task, [FakeConn(status=304, body=b""),
@@ -162,32 +154,23 @@ class FingerprintBaselineRegressionTests(CompareTestBase):
                             "fallback_path": ""})
         return task
 
-    def _round(self, results: list) -> list:
-        return list(results)
+    def _probe_round(self, task: dict, results: list) -> compare.Outcome:
+        """用一组假 API 响应跑一轮指纹探测（ApiError 实例会照样抛出去）。"""
+        with mock.patch.object(api, "api_key", return_value="test-key"), \
+             mock.patch.object(api, "request", side_effect=list(results)):
+            return self.run_task(task, [])
 
     def test_probe_failure_does_not_drop_other_model_fingerprint(self) -> None:
         task = self._task()
-        with mock.patch.object(api, "api_key", return_value="test-key"), \
-             mock.patch.object(api, "request", side_effect=self._round([
-                 {"system_fingerprint": "FP_CHAT_1"},
-                 {"system_fingerprint": "FP_R1"},
-             ])):
-            self.run_task(task, [])
-        with mock.patch.object(api, "api_key", return_value="test-key"), \
-             mock.patch.object(api, "request", side_effect=self._round([
-                 api.ApiError("/chat/completions", "boom", 500),
-                 {"system_fingerprint": "FP_R1"},
-             ])):
-            self.run_task(task, [])
-        with mock.patch.object(api, "api_key", return_value="test-key"), \
-             mock.patch.object(api, "request", side_effect=self._round([
-                 {"system_fingerprint": "FP_CHAT_2"},
-                 {"system_fingerprint": "FP_R1"},
-             ])):
-            outcome = self.run_task(task, [])
+        self._probe_round(task, [{"system_fingerprint": "FP_CHAT_1"},
+                                 {"system_fingerprint": "FP_R1"}])
+        self._probe_round(task, [api.ApiError("/chat/completions", "boom", 500),
+                                 {"system_fingerprint": "FP_R1"}])
+        outcome = self._probe_round(task, [{"system_fingerprint": "FP_CHAT_2"},
+                                           {"system_fingerprint": "FP_R1"}])
         changes = [s for s in outcome.signals if s.get("kind") == "fingerprint_change"]
         self.assertEqual(len(changes), 1, "聊天模型换了指纹必须报出来")
-        self.assertIn("deepseek-chat", changes[0]["detail"])
+        self.assertIn("deepseek-flash", changes[0]["detail"])
 
 
 class SitemapIndexRegressionTests(CompareTestBase):
@@ -195,22 +178,20 @@ class SitemapIndexRegressionTests(CompareTestBase):
 
     def test_all_children_are_fetched(self) -> None:
         task = self.docs_task()
+        xml = {"Content-Type": "application/xml"}
         children = ["https://api-docs.deepseek.com/sm" + str(index) + ".xml"
                     for index in range(9)]
         index_xml = ("<sitemapindex>"
                      + "".join("<sitemap><loc>" + url + "</loc></sitemap>"
                                for url in children)
                      + "</sitemapindex>")
-        responses = [html_response(index_xml, headers={"Content-Type": "application/xml"})]
-        for index in range(9):
-            responses.append(html_response(
-                "<urlset><url><loc>https://api-docs.deepseek.com/p" + str(index)
-                + "/</loc></url></urlset>",
-                headers={"Content-Type": "application/xml"}))
-        for index in range(9):
-            responses.append(html_response(
-                "<html><body><p>正文足够长足够长足够长足够长足够长" + str(index)
-                + "。</p></body></html>"))
+        responses = [html_response(index_xml, headers=xml)]
+        responses += [html_response("<urlset><url><loc>https://api-docs.deepseek.com/p"
+                                    + str(index) + "/</loc></url></urlset>", headers=xml)
+                      for index in range(9)]
+        responses += [html_response("<html><body><p>正文足够长足够长足够长足够长足够长"
+                                    + str(index) + "。</p></body></html>")
+                      for index in range(9)]
         outcome = self.run_task(task, responses)
         self.assertEqual(outcome.total, 9, "9 个子 sitemap 都要抓")
         self.assertTrue(outcome.complete)
@@ -235,51 +216,21 @@ class HashStripRegressionTests(unittest.TestCase):
 class SensitiveTextRegressionTests(unittest.TestCase):
     """第 8 条：敏感词只查改动前 20 行，第 25 行的价格升不到 3 级。"""
 
-    def test_price_beyond_first_20_lines_is_important(self) -> None:
+    def test_price_beyond_first_20_lines_is_detected(self) -> None:
         lines = ["第 " + str(index) + " 行普通内容" for index in range(100)]
         lines[24] = "输出价格 2 元 / 百万 tokens"
-        signal = {
-            "kind": "page_text",
-            "page": "https://api-docs.deepseek.com/zh-cn/guides/vision/",
-            "before": "",
-            "after": "\n".join(lines),
-            "sensitive_text": "\n".join(lines),
-            "added_lines": lines[:20],
-            "removed_lines": [],
-            "text_changed_chars": 500,
-        }
-        level, why = rules.signal_level(signal)
-        self.assertEqual(level, 3, "第 25 行的价格必须能升到 3 级：" + why)
+        signal = {"kind": "page_text",
+                  "page": "https://api-docs.deepseek.com/zh-cn/guides/vision/",
+                  "before": "", "after": "\n".join(lines),
+                  "sensitive_text": "\n".join(lines),
+                  "added_lines": lines[:20], "removed_lines": [],
+                  "text_changed_chars": 500}
+        # 敏感主题扫的是全量差异文本（sensitive_text），不是只留前 20 行的
+        # added_lines：第 25 行的价格必须被看见（判几级归模型）。
+        self.assertIn("金额", rules.has_sensitive(rules.changed_blob(signal)))
 
-    def test_major_topic_gate_sees_full_diff(self) -> None:
-        lines = ["第 " + str(index) + " 行普通内容" for index in range(40)]
-        lines[24] = "新模型发布：DeepSeek V9"
-        package = {"signals": [{"kind": "page_text", "page": "https://x/",
-                                "sensitive_text": "\n".join(lines),
-                                "added_lines": lines[:20]}]}
-        answer = {
-            "level": 2,
-            "summary_points": ["普通内容调整"],
-            "analysis": {"sections": [{"title": "主题", "text": "正文"}]},
-            "impact": "影响",
-            "advice": "建议",
-            "evidence": [{"claim": "结论", "quote": "原文", "locator": "signal:0"}],
-            "no_change_check": {"answer": "本轮有变化", "basis": ["signal:0"]},
-            "major_topic": {"hit": False, "kind": "none", "why": "不涉及"},
-        }
-        reasons = validate.validate(answer, package=package, rule_level=2)
-        self.assertTrue(any("重大主题" in reason for reason in reasons),
-                        "第 25 行的重大主题必须让 D42 闸门生效")
-
-
-class AssetRemoveLevelTests(unittest.TestCase):
-    """第 11 条：资源下线说明文字含「下线」，命中敏感词被判 3 级。"""
-
-    def test_asset_removed_is_minor(self) -> None:
-        signal = {"kind": "asset_url", "asset": "https://x/static/js/main.old.js",
-                  "action": "remove", "detail": "下线前端资源"}
-        level, why = rules.signal_level(signal)
-        self.assertEqual(level, 1, "资源下线按轻微级处理：" + why)
+    # 2026-12-03：D42 语义闸门（major_topic.hit 必须为 true）已下线，
+    # 原来这条「第 25 行关键词要能被闸门看到」的用例随之删除。
 
 
 class AppVersionHistoryTests(CompareTestBase):
@@ -287,11 +238,20 @@ class AppVersionHistoryTests(CompareTestBase):
 
     TENCENT = '<span class="AppInfo_version__0KNZh">V<!-- -->{v}</span>'
     XIAOMI = '<div style="float: left">版本号</div><div style="float:right;">{v}</div>'
+    # 应用宝渠道 2026-12-13 起暂停；测试里临时加回来，保留多商店去重覆盖。
+    TENCENT_CHANNEL = {
+        "platform": "android", "channel": "tencent",
+        "url": config.APP_TENCENT_URL, "method": "GET", "gives_version": True,
+        "version_pattern":
+            r"AppInfo_version[^>]*>\s*V?(?:<!--\s*-->)?\s*(\d+\.\d+(?:\.\d+)?)",
+    }
 
     def _task(self) -> dict:
         task = config.task("app.versions")
-        task["channels"] = tuple(c for c in task["channels"]
-                                 if c["channel"] in ("tencent", "xiaomi"))
+        task["channels"] = (
+            self.TENCENT_CHANNEL,
+            *(c for c in task["channels"] if c["channel"] == "xiaomi"),
+        )
         return task
 
     def _round(self, tencent: str, xiaomi: str) -> list:
@@ -314,18 +274,13 @@ class NotifyRegressionTests(unittest.TestCase):
     """第 10 / 13 / 14 条：渠道互相拖累、部分拒收、半套配置。"""
 
     def setUp(self) -> None:
-        self.dir = TMP_ROOT / ("notify-regressions-" + self._testMethodName)
-        shutil.rmtree(self.dir, ignore_errors=True)
-        self.dir.mkdir(parents=True, exist_ok=True)
+        self.dir = temp_dir("notify-regressions-")
+        # 清理后进先出：先关库再删目录，否则 Windows 上句柄还占着。
+        self.addCleanup(cleanup, self.dir)
         self.db = store.open_db(self.dir / "t.sqlite3")
+        self.addCleanup(self.db.close)
         self.enterContext(mock.patch.object(notify, "RETRY_DELAYS", (0, 0)))
         self.enterContext(mock.patch.dict(os.environ, CLEAN_ENV, clear=False))
-
-    def tearDown(self) -> None:
-        try:
-            self.db.close()
-        finally:
-            shutil.rmtree(self.dir, ignore_errors=True)
 
     def _add_event(self, level: int = 2) -> None:
         store.upsert_event(self.db, {
@@ -334,9 +289,6 @@ class NotifyRegressionTests(unittest.TestCase):
         })
         store.set_analysis(self.db, EVENT_ID, make_analysis(level=level), level)
         store.mark_published(self.db, EVENT_ID)
-
-    def _pushed(self) -> int:
-        return int(store.get_event(self.db, EVENT_ID)["pushed"])
 
     def test_second_round_does_not_resend_succeeded_channel(self) -> None:
         self._add_event(level=2)
@@ -348,7 +300,7 @@ class NotifyRegressionTests(unittest.TestCase):
             self.assertFalse(notify.notify_event(self.db, EVENT_ID, mailer=mailer,
                                                  qq=FakeQQ(fail_times=99)))
         self.assertEqual(len(mailer.calls), 1, "邮件已经送达，不能跟着 QQ 每轮重发")
-        self.assertEqual(self._pushed(), 0)
+        self.assertEqual(int(store.get_event(self.db, EVENT_ID)["pushed"]), 0)
 
     def test_partial_refusal_is_not_treated_as_sent(self) -> None:
         def sender(subject: str, text: str, html: str) -> None:

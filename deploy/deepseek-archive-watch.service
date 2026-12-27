@@ -1,0 +1,36 @@
+[Unit]
+Description=DeepSeek Monitor Archive Watch (fingerprints + chat/platform/harness)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/deepseek-archive-watch
+EnvironmentFile=/opt/docwatch-v2/env
+Environment=ARCHIVE_WATCH_STATE=/var/lib/deepseek-archive-watch/state.json
+Environment=ARCHIVE_WATCH_EVENTS=/var/lib/deepseek-archive-watch/events
+Environment=TZ=Asia/Shanghai
+ExecStart=/usr/bin/python3 /opt/deepseek-archive-watch/archive_watch.py
+TimeoutStartSec=180
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+
+# 仅用于回滚；默认停用。启用前必须保持下面的沙箱限制。
+DynamicUser=yes
+StateDirectory=deepseek-archive-watch
+StateDirectoryMode=0700
+ProtectSystem=strict
+ReadWritePaths=/var/lib/deepseek-archive-watch
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

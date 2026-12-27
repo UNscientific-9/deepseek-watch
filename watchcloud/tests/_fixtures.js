@@ -684,15 +684,15 @@ function eventDaily(sinceTs) {
 }
 
 function adjacentEvent(sql, args) {
-  const [changedTs, sameTs, id] = args;
-  const previous = /changed_ts < \?/.test(sql);
+  const [changedTs, id] = args;
+  const previous = /\(changed_ts,\s*id\)\s*<\s*\(\?,\s*\?\)/i.test(sql);
   const candidates = EVENTS.filter((event) => (
     previous
-      ? event.changedTs < changedTs || (event.changedTs === sameTs && event.id < id)
-      : event.changedTs > changedTs || (event.changedTs === sameTs && event.id > id)
+      ? event.changedTs < changedTs || (event.changedTs === changedTs && event.id < id)
+      : event.changedTs > changedTs || (event.changedTs === changedTs && event.id > id)
   ));
   const [first] = sortEvents(candidates, orderDirection(sql));
-  return first ? rowFor(first, sql) : null;
+  return first ? { slug: first.slug, title: first.title } : null;
 }
 
 function firstResult(sql, args) {
@@ -715,10 +715,7 @@ function firstResult(sql, args) {
     if (!event) return null;
     return rowFor(event, sql);
   }
-  if (/changed_ts < \? OR \(changed_ts = \? AND id < \?\)/i.test(sql)) {
-    return adjacentEvent(sql, args);
-  }
-  if (/changed_ts > \? OR \(changed_ts = \? AND id > \?\)/i.test(sql)) {
+  if (/\(changed_ts,\s*id\)\s*(?:<|>)\s*\(\?,\s*\?\)/i.test(sql)) {
     return adjacentEvent(sql, args);
   }
   return null;
@@ -727,8 +724,13 @@ function firstResult(sql, args) {
 function allResult(sql, args) {
   if (/FROM event_changes/i.test(sql)) {
     const event = EVENTS_BY_ID.get(String(args[0] ?? ""));
+    const select = sql.slice(0, sql.search(/FROM event_changes/i));
+    const wantsDiff = /(?<![_a-z])diff(?![_a-z])/i.test(select);
     return {
-      results: (event?.changes || []).slice().sort((left, right) => left.idx - right.idx),
+      results: (event?.changes || [])
+        .slice()
+        .sort((left, right) => left.idx - right.idx)
+        .map((row) => (wantsDiff ? row : { ...row, diff: undefined })),
     };
   }
   if (/FROM source_status/i.test(sql)) {
@@ -776,14 +778,14 @@ function allResult(sql, args) {
     };
   }
   if (/FROM rss_daily/i.test(sql)) {
-    const limit = Number(args[0]) || RSS_DAILY.length;
+    const [firstDay, lastDay] = args;
     // 与 db.js 的 `ORDER BY day DESC, source ASC` 一致。
     const ordered = RSS_DAILY.slice().sort((left, right) => {
       if (left.day !== right.day) return left.day < right.day ? 1 : -1;
       if (left.source === right.source) return 0;
       return left.source < right.source ? -1 : 1;
     });
-    return { results: ordered.slice(0, limit) };
+    return { results: ordered.filter(({ day }) => day >= firstDay && day <= lastDay) };
   }
   if (/FROM events/i.test(sql)) {
     const { filters, rest } = parseListFilters(sql, args);

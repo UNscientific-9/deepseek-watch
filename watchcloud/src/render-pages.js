@@ -1,10 +1,13 @@
 // 列表 / 状态 / 静态页面。页面只组合 common 与 event 的展示函数，不自己发明口径。
-import { REPO_URL, SOURCES, SOURCE_ORDER, STATUS_LABELS, levelLabel, sourceLabel } from "./constants.js";
+import {
+  REPO_URL, SITE_NAME, SOURCES, SOURCE_ORDER, STATUS_HISTORY_SIZE, STATUS_LABELS,
+  STATUS_TREND_DAYS, levelFilterLabel, levelLabel, sourceLabel,
+} from "./constants.js";
 import {
   QUALITY_DISTRIBUTION_LABELS, QUALITY_DISTRIBUTION_ORDER, QQ_GROUP_NUMBER, arrayOr, attr,
   dataFreshness, dayKey, emptyState, esc, filterChipUrl, formatDate, formatNumber,
   formatRelativeTime, groupEventsByDay, layout, levelBadge, nowSeconds, objectOr, pagination,
-  panelHead, qualityBadgeForEvent, recordOrNull, sidebar, sitemapLastmod, statusDot, statusStrip,
+  panelHead, recordOrNull, sidebar, sitemapLastmod, statusDot, statusStrip,
   svg,
 } from "./render-common.js";
 import { displayEventLevel, displayEventSummary, displayEventTitle, isUncapturedChange } from "./render-event.js";
@@ -16,9 +19,9 @@ function signalCountText(event) {
   return `${count} 处变化`;
 }
 
-function eventRow(event, nowTs = nowSeconds()) {
+function eventRow(event, nowTs = nowSeconds(), dayContext = null) {
   const date = formatDate(event.changedTs);
-  const relative = formatRelativeTime(event.changedTs, nowTs);
+  const relative = formatRelativeTime(event.changedTs, nowTs, dayContext);
   const title = displayEventTitle(event);
   const summary = displayEventSummary(event);
   const level = displayEventLevel(event);
@@ -31,7 +34,6 @@ function eventRow(event, nowTs = nowSeconds()) {
         <time datetime="${attr(new Date(event.changedTs * 1000).toISOString())}" title="${attr(date)}">${esc(relative)}</time>
         ${event.signalCount > 1 ? `<span class="meta-dot" aria-hidden="true"></span><span>${signalCountText(event)}</span>` : ""}
         ${internal ? `<span class="level level-internal">未定级</span>` : levelBadge(level)}
-        ${qualityBadgeForEvent(event)}
       </div>
       <h3><a href="/e/${attr(event.slug)}">${esc(title)}</a></h3>
       ${summary ? `<p class="signal-summary">${esc(summary)}</p>` : ""}
@@ -43,15 +45,17 @@ function eventRow(event, nowTs = nowSeconds()) {
 // 「未捕获」记录从主信号流拆出、默认折叠；页面总数与分页不变，避免误以为是已确认更新。
 function renderSignalList(events, emptyHtml, nowTs = nowSeconds()) {
   if (!events.length) return emptyHtml;
+  // 传 0 / 非法值时保持 formatRelativeTime 自己的兜底口径，不拿 1970 年当「今天」。
+  const dayContext = Number(nowTs) ? { today: dayKey(nowTs), yesterday: dayKey(nowTs - 86400) } : null;
   const normal = events.filter((event) => !isUncapturedChange(event)), uncaptured = events.filter(isUncapturedChange);
   const groupedHtml = groupEventsByDay(normal, nowTs).map((group) => `<section class="day-group">
       <h3 class="day-head"><span>${esc(group.label)}</span><span class="day-count">${formatNumber(group.events.length)} 条</span></h3>
-      ${group.events.map((event) => eventRow(event, nowTs)).join("")}
+      ${group.events.map((event) => eventRow(event, nowTs, dayContext)).join("")}
     </section>`).join("");
   return `${normal.length ? groupedHtml : `<p class="internal-empty">本页记录均为未捕获到用户可见变化的内部调整。</p>`}
     ${uncaptured.length ? `<details class="internal-events">
       <summary><span>未提取到用户可见文案的记录</span><b>${formatNumber(uncaptured.length)} 条</b></summary>
-      <div class="internal-events-list">${uncaptured.map((event) => eventRow(event, nowTs)).join("")}</div>
+      <div class="internal-events-list">${uncaptured.map((event) => eventRow(event, nowTs, dayContext)).join("")}</div>
     </details>` : ""}`;
 }
 
@@ -86,7 +90,6 @@ function modelCatalogPanel(snapshot) {
     const isNew = changedRecently && added.includes(model.id);
     return `<div class="catalog-row" role="row">
       <span class="catalog-id mono" role="cell" data-label="模型 API ID">${esc(model.id)}${isNew ? `<span class="catalog-new">NEW</span>` : ""}${model.in_catalog === false ? `<span class="catalog-tag">价格页</span>` : ""}</span>
-      <span role="cell" data-label="价格页版本">${esc(model.version || "—")}</span>
       <span class="catalog-fp mono" role="cell" data-label="当前指纹" title="${attr(model.fingerprint || "")}">${esc(model.fingerprint || "—")}</span>
       <span class="mono" role="cell" data-label="首次记录">${esc(firstSeenTs ? formatDate(firstSeenTs) : "—")}</span>
       <span class="mono" role="cell" data-label="最近检查">${esc(fingerprintTs ? formatDate(fingerprintTs) : "—")}</span>
@@ -103,7 +106,7 @@ function modelCatalogPanel(snapshot) {
     </div>
     <div class="catalog-list" role="table" aria-label="当前模型目录">
       <div class="catalog-row catalog-head" role="row">
-        <span role="columnheader">模型 API ID</span><span role="columnheader">价格页版本</span><span role="columnheader">当前指纹</span><span role="columnheader">首次记录</span><span role="columnheader">最近检查</span>
+        <span role="columnheader">模型 API ID</span><span role="columnheader">当前指纹</span><span role="columnheader">首次记录</span><span role="columnheader">最近检查</span>
       </div>
       ${rows || `<p class="catalog-note">还没有模型数据，下一次巡检后出现。</p>`}
     </div>
@@ -126,7 +129,7 @@ function feedSection({
         </div>
         ${filtered ? `<div class="active-filters">
           ${q ? `<a href="${attr(chipUrl("q"))}">关键词：${esc(q)} ×</a>` : ""}
-          ${activeLevel !== "" ? `<a href="${attr(chipUrl("level"))}">级别：${esc(levelLabel(activeLevel))} ×</a>` : ""}
+          ${activeLevel !== "" ? `<a href="${attr(chipUrl("level"))}">级别：${esc(levelFilterLabel(activeLevel))} ×</a>` : ""}
         </div>` : ""}
         <div class="signal-list">
           ${renderSignalList(events, empty, nowTs)}
@@ -135,20 +138,34 @@ function feedSection({
       </section>`;
 }
 
+// 首页默认只看 3 级，标题要跟着级别走，不能一律写「最新变化」。
+const LEVEL_HEADINGS = { high: "重要与值得看", 3: "重要变化", 2: "值得看的变化", 1: "轻微变化", 0: "噪音记录" };
+
+function levelHeading(level) {
+  // 空字符串表示「所有级别」；Number("") 是 0，不挡住会误显示成「噪音记录」。
+  if (level === "" || level === null || level === undefined) return "最新变化";
+  return LEVEL_HEADINGS[String(level)] || "最新变化";
+}
+
 export function renderHome({ events, total, totalAll, limit, offset, q, activeSource, activeLevel, statuses, counts, siteUrl, recentCount = null, nowTs = nowSeconds() }) {
   const latest = events[0];
   const freshness = dataFreshness(statuses, nowTs);
   const params = {};
   if (q) params.q = q;
-  if (activeLevel !== "") params.level = activeLevel;
+  // 首页的级别必须显式写进翻页 / 链接：省略 level 会被默认值当成「只看重要」，
+  // 读者在「所有级别」翻页时就会突然跳回重要视图。
+  params.level = activeLevel === "" ? "all" : activeLevel;
   if (activeSource) params.source = activeSource;
   const filterBase = activeSource ? `/source/${activeSource}` : "/";
   // chip 只删除自己代表的筛选条件，保留其余条件。
   const chipUrl = (drop) => filterChipUrl(filterBase, params, drop, true);
   const filtered = Boolean(q || activeLevel !== "");
   const summaryParts = [];
-  if (filtered) {
+  if (q) {
     summaryParts.push(`筛选出 ${formatNumber(total)} 条`);
+  } else if (activeLevel !== "") {
+    // 首页默认只看 3 级；这里不能说成「筛选出」，否则读者会以为自己动过筛选。
+    summaryParts.push(`${levelFilterLabel(activeLevel)} · 共 ${formatNumber(total)} 条`);
   } else {
     if (recentCount !== null && recentCount !== undefined) summaryParts.push(`过去 24 小时 ${formatNumber(recentCount)} 条`);
     summaryParts.push(`共 ${formatNumber(totalAll ?? total)} 条记录`);
@@ -161,35 +178,34 @@ export function renderHome({ events, total, totalAll, limit, offset, q, activeSo
         <p class="eyebrow">DEEPSEEK SIGNAL DESK / 独立观测</p>
         <p class="hero-stamp mono">${esc(formatDate(nowTs, true))} · 北京时间</p>
       </div>
-      <div class="hero-grid">
-        <div class="hero-copy">
-          <h1>把每一次变化<span class="hero-break"></span>变成可读的<span class="mark">信号</span></h1>
-          <p class="hero-lead">持续观察 DeepSeek 的公开页面、模型指纹与接口文档。只记录发生了什么、可能影响什么，以及你什么时候该看一眼。</p>
-        </div>
-        <div class="hero-aside">
-          <dl class="hero-facts">
-            <div><dt>已记录</dt><dd>${formatNumber(totalAll ?? total)}<span>条信号</span></dd></div>
-            <div><dt>监控</dt><dd>${String(SOURCE_ORDER.length).padStart(2, "0")}<span>个来源</span></dd></div>
-            <div><dt>巡检</dt><dd>≤30<span>分钟</span></dd></div>
-          </dl>
-          <p class="hero-note">没有账号、没有 Cookie、没有第三方统计。<br>你只需要一个 RSS 阅读器。</p>
-        </div>
+      <div class="hero-copy">
+        <h1>把每一次变化<span class="hero-break"></span>变成可读的<span class="mark">信号</span></h1>
+        <p class="hero-lead">持续观察 DeepSeek 的公开页面、模型指纹与接口文档。只记录发生了什么、可能影响什么，以及你什么时候该看一眼。</p>
       </div>
-      ${statusStrip(statuses, freshness)}
     </section>
     <div class="home-grid">
       ${sidebar({ counts, activeSource, activeLevel, q, basePath: filterBase })}
       ${feedSection({
         sectionAttrs: ' id="signals"', eyebrow: "SIGNAL STREAM / 信号流",
-        heading: q ? `搜索「${esc(q)}」` : activeSource ? esc(sourceLabel(activeSource)) : "最新变化",
+        heading: q ? `搜索「${esc(q)}」` : activeSource ? esc(sourceLabel(activeSource)) : levelHeading(activeLevel),
         latestLine, summaryLine, filtered, q, activeLevel, chipUrl, events, nowTs, total, limit, offset, basePath: filterBase, params,
         empty: emptyState({
-          title: filtered ? "没有匹配的筛选结果" : (totalAll ?? total) > 0 ? "这一页没有记录" : "还没有信号",
-          text: filtered ? "当前条件下没有记录，换一个关键词或清除筛选。" : (totalAll ?? total) > 0 ? "页码可能已经过期，回到第一页看看。" : "监控已就绪。第一次采集之后，这里会出现可读的变化记录。",
+          title: q ? "没有匹配的筛选结果" : activeLevel === "high" ? "最近没有重要或值得看的记录" : activeLevel !== "" ? `没有${levelLabel(activeLevel)}级别的记录` : (totalAll ?? total) > 0 ? "这一页没有记录" : "还没有信号",
+          text: q ? "当前条件下没有记录，换一个关键词或清除筛选。" : activeLevel !== "" ? "换一个级别，或者点左侧「所有级别」看全部信号。" : (totalAll ?? total) > 0 ? "页码可能已经过期，回到第一页看看。" : "监控已就绪。第一次采集之后，这里会出现可读的变化记录。",
           action: !filtered,
         }),
       })}
     </div>
+    <section class="site-status" aria-labelledby="site-status-title">
+      <p class="eyebrow" id="site-status-title">SITE STATUS / 站点状态</p>
+      <dl class="hero-facts">
+        <div><dt>已记录</dt><dd>${formatNumber(totalAll ?? total)}<span>条信号</span></dd></div>
+        <div><dt>监控</dt><dd>${String(SOURCE_ORDER.length).padStart(2, "0")}<span>个来源</span></dd></div>
+        <div><dt>巡检</dt><dd>≤30<span>分钟</span></dd></div>
+      </dl>
+      ${statusStrip(statuses, freshness)}
+      <p class="hero-note">没有账号、没有 Cookie。<br>你只需要一个 RSS 阅读器。</p>
+    </section>
   </main>`;
   return layout({
     title: "DeepSeek 更新与文档变化监控", path: "/", body, activeNav: "home", siteUrl,
@@ -223,12 +239,12 @@ export function renderSource({ source, events, total, limit, offset, activeLevel
         </div>
       </div>
     </header>
-    ${source === "fingerprint" ? modelCatalogPanel(modelsSnapshot) : ""}
+    ${info.catalog ? modelCatalogPanel(modelsSnapshot) : ""}
     <div class="home-grid">
       ${sidebar({ counts, activeSource: source, activeLevel, q, basePath: filterBase })}
       ${feedSection({
-        eyebrow: `SIGNAL STREAM / ${esc(info.short)}`,
-        heading: q ? `搜索「${esc(q)}」` : activeLevel !== "" ? esc(levelLabel(activeLevel)) : "全部记录",
+        sectionAttrs: ' id="signals"', eyebrow: `SIGNAL STREAM / ${esc(info.short)}`,
+        heading: q ? `搜索「${esc(q)}」` : activeLevel !== "" ? esc(levelFilterLabel(activeLevel)) : "全部记录",
         latestLine, summaryLine, filtered, q, activeLevel, chipUrl, events, nowTs, total, limit, offset, basePath: filterBase, params,
         empty: emptyState({
           title: filtered ? "没有匹配的筛选结果" : (counts[source] || 0) > 0 ? "这一页没有记录" : "这个来源还没有信号",
@@ -290,8 +306,8 @@ function statusTable(statuses, nowTs = nowSeconds()) {
 function statusHistoryPanel(statusHistory = {}) {
   const rows = SOURCE_ORDER.map((source) => {
     // 手机端只放得下 14 格；桌面也统一用 14 格，避免“标题写 30、实际看到 14”。
-    const entries = Array.isArray(statusHistory[source]) ? statusHistory[source].slice(0, 14) : [];
-    const padded = [...Array(14 - entries.length).fill(null), ...entries.reverse()];
+    const entries = Array.isArray(statusHistory[source]) ? statusHistory[source].slice(0, STATUS_HISTORY_SIZE) : [];
+    const padded = [...Array(STATUS_HISTORY_SIZE - entries.length).fill(null), ...entries.reverse()];
     let okCount = 0;
     let warnCount = 0;
     let emptyCount = 0;
@@ -307,7 +323,7 @@ function statusHistoryPanel(statusHistory = {}) {
       const label = `${formatDate(item.checkedTs)} · ${state}`;
       return `<span class="history-cell ${cls}" title="${attr(label)}" aria-label="${attr(label)}"></span>`;
     }).join("");
-    const summary = `最近 14 次巡检：正常 ${okCount} 次，异常 ${warnCount} 次，暂无记录 ${emptyCount} 次`;
+    const summary = `最近 ${STATUS_HISTORY_SIZE} 次巡检：正常 ${okCount} 次，异常 ${warnCount} 次，暂无记录 ${emptyCount} 次`;
     return `<div class="history-row">
       <a class="history-source" href="/source/${attr(source)}">${esc(sourceLabel(source))}</a>
       <div class="history-cells" role="img" aria-label="${attr(`${sourceLabel(source)}，${summary}`)}">${cells}</div>
@@ -408,11 +424,10 @@ function pipelinePanel(pushMeta, nowTs, totalEvents = null) {
 }
 
 // 近 N 天的日期桶（从早到晚），rssStats 和 eventTrend 共用。
-function dayWindow(days, initial) {
+function dayWindow(nowTs, initial) {
   const byDay = new Map();
-  for (let index = days - 1; index >= 0; index -= 1) {
-    const date = new Date(Date.now() - index * 86400 * 1000);
-    byDay.set(dayKey(Math.floor(date.getTime() / 1000)), initial());
+  for (let index = STATUS_TREND_DAYS - 1; index >= 0; index -= 1) {
+    byDay.set(dayKey(nowTs - index * 86400), initial());
   }
   return byDay;
 }
@@ -433,8 +448,8 @@ function barsHtml(rows, isEvent = false) {
     </div>`;
 }
 
-function rssStats(daily, todayEvents, days = 7) {
-  const byDay = dayWindow(days, () => ({ total: 0, sources: {} }));
+function rssStats(daily, todayEvents, nowTs) {
+  const byDay = dayWindow(nowTs, () => ({ total: 0, sources: {} }));
   for (const row of daily) {
     if (!byDay.has(row.day)) continue;
     const entry = byDay.get(row.day);
@@ -443,7 +458,7 @@ function rssStats(daily, todayEvents, days = 7) {
   }
   const rows = [...byDay.entries()];
   const total = rows.reduce((sum, [, value]) => sum + value.total, 0);
-  const today = byDay.get(dayKey(nowSeconds()))?.total || 0;
+  const today = byDay.get(dayKey(nowTs))?.total || 0;
   const breakdown = rows.reduce((acc, [, value]) => {
     for (const [source, count] of Object.entries(value.sources)) acc[source] = (acc[source] || 0) + count;
     return acc;
@@ -451,7 +466,7 @@ function rssStats(daily, todayEvents, days = 7) {
   return `<section class="stats-section">
     <div class="section-head">
       <div><p class="eyebrow">RSS PULLS / 拉取统计</p><h2>订阅拉取记录（近似）</h2></div>
-      <span class="stats-total"><strong>${formatNumber(total)}</strong><span class="mono">LAST ${days} DAYS</span></span>
+      <span class="stats-total"><strong>${formatNumber(total)}</strong><span class="mono">LAST ${STATUS_TREND_DAYS} DAYS</span></span>
     </div>
     <div class="stats-today">
       <div><strong>${formatNumber(today)}</strong><span>今天记录到的拉取</span></div>
@@ -464,13 +479,13 @@ function rssStats(daily, todayEvents, days = 7) {
   </section>`;
 }
 
-function eventTrend(eventDaily, days = 7) {
-  const byDay = dayWindow(days, () => 0);
+function eventTrend(eventDaily, nowTs) {
+  const byDay = dayWindow(nowTs, () => 0);
   for (const row of eventDaily) if (byDay.has(row.day)) byDay.set(row.day, row.count);
   const rows = [...byDay.entries()];
   const total = rows.reduce((sum, [, count]) => sum + count, 0);
   return `<section class="status-panel compact event-trend">
-    ${panelHead("EVENTS / 新增事件", "近 7 天新增", `${formatNumber(total)} EVENTS`)}
+    ${panelHead("EVENTS / 新增事件", `近 ${STATUS_TREND_DAYS} 天新增`, `${formatNumber(total)} EVENTS`)}
     ${barsHtml(rows, true)}
   </section>`;
 }
@@ -490,7 +505,7 @@ export function renderStatus({ statuses, statusHistory = {}, daily, eventDaily =
       <div class="page-head-grid">
         <div>
           <h1>这条观测线还在正常工作吗？</h1>
-          <p class="page-lead">Chat / Platform 网页与文档约每 5 分钟、Harness 页面约每 30 分钟、模型目录约每 5 分钟、模型指纹约每 30 分钟巡检一次。状态异常时，网站会保留最后一次成功的记录，不伪装成新鲜数据。</p>
+          <p class="page-lead">Chat / Platform 网页与文档约每 5 分钟、Harness 页面约每 30 分钟、模型目录约每 5 分钟、模型指纹平时约每 10 分钟、发现变化后 2 小时内约每 5 分钟巡检一次。状态异常时，网站会保留最后一次成功的记录，不伪装成新鲜数据。</p>
         </div>
         <div class="page-head-side">
           <span class="big-count">${formatNumber(totalEvents)}</span>
@@ -502,7 +517,7 @@ export function renderStatus({ statuses, statusHistory = {}, daily, eventDaily =
     ${staleNotice}
     <div class="status-layout">
       <section class="status-panel history-panel">
-        ${panelHead("RECENT CHECKS", "最近 14 次巡检", "绿色正常 · 橙色异常 · 灰色无记录")}
+        ${panelHead("RECENT CHECKS", `最近 ${STATUS_HISTORY_SIZE} 次巡检`, "绿色正常 · 橙色异常 · 灰色无记录")}
         ${statusHistoryPanel(statusHistory)}
       </section>
       <section class="status-panel">
@@ -510,8 +525,8 @@ export function renderStatus({ statuses, statusHistory = {}, daily, eventDaily =
         ${statusTable(statuses, nowTs)}
       </section>
       ${pipelinePanel(pushMeta, nowTs, totalEvents)}
-      ${rssStats(daily, todayEvents)}
-      ${eventTrend(eventDaily)}
+      ${rssStats(daily, todayEvents, nowTs)}
+      ${eventTrend(eventDaily, nowTs)}
       <section class="status-panel compact">
         ${panelHead("COVERAGE", "记录分布")}
         <div class="coverage-list">
@@ -558,7 +573,7 @@ export function renderAbout({ siteUrl }) {
         ${proseSection("02 / HOW TO READ", "级别是一个路标，不是结论", `<div class="level-explain">
             ${[3, 2, 1, 0].map((level) => `<div>${levelBadge(level)}<p>${esc({ 3: "可能会影响价格、能力或兼容性，建议尽快看。", 2: "值得花几分钟确认，可能要调整用法。", 1: "轻微变化，知道即可。", 0: "构建、缓存或纯前端抖动，通常可以忽略。" }[level])}</p></div>`).join("")}
           </div>`)}
-        ${proseSection("03 / PRIVACY", "没有账号，也就不需要信任一个账号系统", "<p>全站只读，不使用 Cookie、第三方统计或账号系统。RSS 是唯一的订阅方式；只按日期记录 RSS 拉取次数，不记录 IP、User-Agent 或身份，不能定位到个人。</p>")}
+        ${proseSection("03 / PRIVACY", "没有账号，也就不需要信任一个账号系统", "<p>全站只读，不使用 Cookie 或账号系统。RSS 拉取只按日期汇总，不记录 IP、User-Agent 或身份，不能定位到个人。</p>")}
         ${proseSection("04 / RSS", "把变化放进你的阅读器", `<p>把地址粘进任意 RSS 阅读器即可；默认只推送级别 1 及以上的记录。</p>
           <div class="feed-links">
             ${feedLink("/feed.xml", "全部信号", siteUrl)}
@@ -635,6 +650,44 @@ export function renderSitemap(events, siteUrl) {
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
 ${urls.map(({ path, lastmod }) => `  <url><loc>${esc(base + path)}</loc>${lastmod ? `<lastmod>${lastmod}</lastmod>` : ""}</url>`).join("\n")}
 </urlset>`;
+}
+
+// /llms.txt（D-01 最小版）：给 LLM 与脚本一条稳定的纯文本入口。
+// 只做这一份索引，不做单条 md / 分类分片——同一份记录导出多份，一致性和维护
+// 成本都会翻倍，而我们总共只有百来条事件，一份 llms.txt + RSS 已经够读。
+export function renderLlms(events, siteUrl) {
+  const base = siteUrl.replace(/\/$/, "");
+  const lines = [
+    "# " + SITE_NAME,
+    "",
+    "> 只读观测站：记录 DeepSeek 官方公开页面、手机 App 与模型指纹的变化，"
+      + "每条变化都附证据、影响与建议。不是 DeepSeek 官方项目。",
+    "",
+    "## 机器入口",
+    "",
+    "- 全部事件 RSS：" + base + "/feed.xml",
+    ...SOURCE_ORDER.map((source) => "- " + sourceLabel(source) + " RSS："
+      + base + "/feed/" + source + ".xml"),
+    "- 站点地图：" + base + "/sitemap.xml",
+    "- 健康检查：" + base + "/healthz",
+    "",
+    "## 口径",
+    "",
+    "- 级别：0 噪音 / 1 轻微 / 2 值得看 / 3 重要（0 级照常归档，不发邮件）",
+    "- 来源：" + SOURCE_ORDER.map((source) => source + "（" + sourceLabel(source) + "）").join(" / "),
+    "",
+    "## 最近事件（" + events.length + " 条，按变化时间倒序）",
+    "",
+  ];
+  for (const event of events) {
+    lines.push(
+      "- [" + displayEventLevel(event) + "] " + displayEventTitle(event)
+      + " — " + sourceLabel(event.source) + " · " + formatDate(event.changedTs, false)
+      + " — " + base + "/e/" + event.slug,
+    );
+  }
+  lines.push("");
+  return lines.join("\n");
 }
 
 export function renderRobots(siteUrl) {

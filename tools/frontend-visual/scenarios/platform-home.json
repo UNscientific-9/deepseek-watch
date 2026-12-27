@@ -1,0 +1,117 @@
+{
+  "name": "platform-home",
+  "description": "登录后的 Platform 控制台用量首页（空数据 mock；前端 hostname 白名单只认 localhost，截图须用 --host localhost）",
+  "entry": "index.html",
+  "waitForText": "用量信息",
+  "fullPage": true,
+  "mocks": {
+    "/api/v0/users/current": {
+      "code": 0,
+      "msg": "",
+      "data": {
+        "biz_code": 0,
+        "biz_msg": "",
+        "biz_data": {
+          "token": "fake-token-demo",
+          "id": "demo-user-1",
+          "email": "demo@example.com",
+          "mobile": "",
+          "area_code": "",
+          "status": 0,
+          "id_profile": null,
+          "chat": null
+        }
+      }
+    },
+    "/api/v0/client/settings": {
+      "code": 0,
+      "msg": "",
+      "data": {
+        "biz_code": 0,
+        "biz_msg": "",
+        "biz_data": {
+          "settings": {
+            "banner": {
+              "value": {
+                "items": []
+              }
+            }
+          },
+          "version": 1
+        }
+      }
+    },
+    "/api/v0/users/get_user_summary": {
+      "code": 0,
+      "msg": "",
+      "data": {
+        "biz_code": 0,
+        "biz_msg": "",
+        "biz_data": {
+          "current_token": 1000000,
+          "total_usage": 12345,
+          "monthly_usage": 678,
+          "total_available_token_estimation": 900000,
+          "normal_wallets": [
+            {
+              "balance": "88.88",
+              "currency": "CNY",
+              "token_estimation": 850000
+            }
+          ],
+          "bonus_wallets": [],
+          "total_costs": [
+            {
+              "currency": "CNY",
+              "amount": "23.45"
+            }
+          ]
+        }
+      }
+    },
+    "/api/v0/users/get_api_keys": {
+      "code": 0,
+      "msg": "",
+      "data": {
+        "biz_code": 0,
+        "biz_msg": "",
+        "biz_data": {
+          "api_keys": []
+        }
+      }
+    },
+    "/api/v0/usage/by_api_key/amount": {
+      "code": 0,
+      "msg": "",
+      "data": {
+        "biz_code": 0,
+        "biz_msg": "",
+        "biz_data": {
+          "start": 0,
+          "end": 0,
+          "bucket": 0,
+          "models": [],
+          "functions": [],
+          "function_series": [],
+          "data": []
+        }
+      }
+    },
+    "/api/v0/usage/by_api_key/cost": {
+      "code": 0,
+      "msg": "",
+      "data": {
+        "biz_code": 0,
+        "biz_msg": "",
+        "biz_data": {
+          "start": 0,
+          "end": 0,
+          "bucket": 0,
+          "models": [],
+          "functions": [],
+          "data": []
+        }
+      }
+    }
+  }
+}

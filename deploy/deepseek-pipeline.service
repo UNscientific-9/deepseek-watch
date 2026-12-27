@@ -1,0 +1,62 @@
+[Unit]
+Description=DeepSeek 统一流水线轻量轮（每 5 分钟比对 + 证据增量）
+Wants=network-online.target
+After=network-online.target
+# 只由 deepseek-pipeline.timer 每 5 分钟触发；单次 oneshot，不常驻。
+# 正式切换前不要 enable / start：新流水线还没有接管线上站点与通知。
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/deepseek-pipeline
+# env 含 DEEPSEEK_API_KEY / JUDGE_GATEWAY_BASE_URL / JUDGE_GATEWAY_JUDGE_GROUP / INGEST_TOKEN 等，
+# 600 root，不进仓库；前面的 - 表示文件缺失也不阻止启动，由代码按「跳过」处理。
+EnvironmentFile=-/opt/deepseek-pipeline/env
+# 代码在 /opt/deepseek-pipeline/pipeline；从 /opt/deepseek-pipeline 起才能 import pipeline。
+Environment=PYTHONPATH=/opt/deepseek-pipeline
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TZ=Asia/Shanghai
+# 运行数据（SQLite / 按来源的证据快照）与代码分开，绝不写回代码目录。
+Environment=PIPELINE_DATA_DIR=/var/lib/deepseek-pipeline
+# 轻量轮抓取预算（秒，与 pipeline/config.py 的 ROUND_BUDGET_SECONDS 默认值一致）；
+# 必须小于下面的 TimeoutStartSec，留出判读 / 发布 / 通知的余量。
+Environment=PIPELINE_ROUND_BUDGET=240
+# 2026-12-10 起判读拆到 deepseek-judge.service：本单元只管采集 / 比对 / 入库 / 上站，
+# 不再等模型。判读慢不会再堵住 5 分钟的检查节奏。
+ExecStart=/usr/bin/python3 -m pipeline.run --no-judge
+# 240s 抓取预算 + 660s 判读 / 发布 / 通知余量。到点由代码主动收手，
+# 不靠 SIGTERM 截断（截断会让整轮结果没落盘）。
+TimeoutStartSec=900
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+# 运行数据目录由 systemd 创建（root:root 0750），证据按来源分目录存放。
+StateDirectory=deepseek-pipeline
+StateDirectoryMode=0750
+
+# 沙箱：root 运行（要读旧系统 /var/lib/private 下的只读证据），系统只读 + 只放行运行数据目录。
+ProtectSystem=strict
+ReadWritePaths=/var/lib/deepseek-pipeline
+ProtectHome=read-only
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=yes
+# 只保留读旧系统私有目录所需的 capability：bundle-vault 在 /var/lib/private 下，
+# 属主是 webwatch 的 DynamicUser，root 不带 DAC 覆盖会读不到；其余 capability 全部丢弃。
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+# 只做出站 HTTPS 和本机 JudgeGateway（127.0.0.1:3425）；不监听任何端口。
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# 轻量轮只抓变化，内存占用低于全量轮（实测远低于 100 MB）：512M 软上限 / 1G 兜底。
+MemoryHigh=512M
+MemoryMax=1G
+TasksMax=64

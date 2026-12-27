@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeepSeek 观测站 · 品牌图</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Noto+Serif+SC:wght@600&family=Syne:wght@700;800&family=ZCOOL+QingKe+HuangYou&display=swap" rel="stylesheet">
+<style>
+  @font-face {
+    font-family: "Syne Local";
+    src: url("fonts/Syne-ExtraBold.ttf") format("truetype");
+    font-weight: 800;
+    font-style: normal;
+    font-display: block;
+  }
+  @font-face {
+    font-family: "Noto Sans Local";
+    src: url("fonts/NotoSansSC-VF.ttf") format("truetype");
+    font-weight: 100 900;
+    font-style: normal;
+    font-display: block;
+  }
+  :root {
+    --ink: #0c161b;
+    --ink-deep: #071014;
+    --paper: #f4f1e9;
+    --blue: #1e4cf0;
+    --orange: #d9481c;
+    --muted: rgba(244, 241, 233, .56);
+    --hairline: rgba(244, 241, 233, .16);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 1600px; height: 1600px; }
+  body { background: var(--ink); }
+  .frame {
+    position: relative;
+    width: 1600px;
+    height: 1600px;
+    overflow: hidden;
+    background:
+      radial-gradient(circle at 50% 31%, rgba(30, 76, 240, .22), transparent 30%),
+      radial-gradient(circle at 78% 78%, rgba(217, 72, 28, .09), transparent 25%),
+      linear-gradient(180deg, #0c161b 0%, #091318 58%, #071014 100%);
+  }
+  .frame::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(rgba(244, 241, 233, .035) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(244, 241, 233, .035) 1px, transparent 1px);
+    background-size: 80px 80px;
+    -webkit-mask-image: radial-gradient(circle at 50% 45%, rgba(0,0,0,.85), transparent 72%);
+    mask-image: radial-gradient(circle at 50% 45%, rgba(0,0,0,.85), transparent 72%);
+  }
+  .topline {
+    position: absolute;
+    top: 76px;
+    left: 120px;
+    right: 120px;
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    font-family: "IBM Plex Mono", monospace;
+    font-size: 17px;
+    font-weight: 500;
+    letter-spacing: .28em;
+    color: var(--muted);
+    text-transform: uppercase;
+  }
+  .topline .dot {
+    width: 9px;
+    height: 9px;
+    background: var(--blue);
+    border-radius: 50%;
+    box-shadow: 0 0 22px rgba(30, 76, 240, .8);
+  }
+  .topline .rule {
+    flex: 1;
+    height: 1px;
+    background: var(--hairline);
+  }
+  .topline .right { color: rgba(244, 241, 233, .34); }
+
+  .icon-stage {
+    position: absolute;
+    top: 320px;
+    left: 0;
+    width: 100%;
+    display: flex;
+    justify-content: center;
+  }
+  .icon-shell {
+    position: relative;
+    width: 410px;
+    height: 410px;
+    padding: 38px;
+    background: rgba(244, 241, 233, .045);
+    border: 1px solid rgba(244, 241, 233, .15);
+    box-shadow:
+      0 48px 110px rgba(0, 0, 0, .55),
+      0 0 0 1px rgba(244, 241, 233, .04) inset;
+  }
+  .icon-shell::before,
+  .icon-shell::after {
+    content: "";
+    position: absolute;
+    width: 22px;
+    height: 22px;
+    border-color: rgba(244, 241, 233, .38);
+    border-style: solid;
+  }
+  .icon-shell::before {
+    top: -1px;
+    left: -1px;
+    border-width: 2px 0 0 2px;
+  }
+  .icon-shell::after {
+    right: -1px;
+    bottom: -1px;
+    border-width: 0 2px 2px 0;
+  }
+  .icon-shell svg { display: block; width: 100%; height: 100%; }
+
+  .wordmark {
+    position: absolute;
+    top: 910px;
+    left: 100px;
+    right: 100px;
+    display: flex;
+    justify-content: center;
+    align-items: baseline;
+    gap: 24px;
+    white-space: nowrap;
+    color: var(--paper);
+  }
+  .wordmark .latin {
+    font-family: "Syne Local", "Syne", sans-serif;
+    font-weight: 800;
+    font-size: 120px;
+    line-height: .8;
+    letter-spacing: -.07em;
+  }
+  .wordmark .cn {
+    font-family: "Noto Sans Local", "Noto Sans SC", sans-serif;
+    font-weight: 900;
+    font-size: 110px;
+    line-height: .92;
+    letter-spacing: .01em;
+  }
+  .wordmark .dot {
+    color: var(--orange);
+    font-family: "Syne Local", "Syne", sans-serif;
+    font-weight: 800;
+    font-size: 120px;
+    line-height: .8;
+    margin-left: -12px;
+  }
+
+  .tagline {
+    position: absolute;
+    top: 1128px;
+    left: 0;
+    width: 100%;
+    text-align: center;
+    font-family: "Noto Serif SC", serif;
+    font-weight: 600;
+    font-size: 44px;
+    letter-spacing: .16em;
+    color: rgba(244, 241, 233, .72);
+  }
+  .tagline .em { color: var(--paper); }
+
+  .accent {
+    position: absolute;
+    top: 1248px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    gap: 8px;
+    align-items: flex-end;
+  }
+  .accent i { display: block; width: 7px; background: var(--paper); opacity: .92; }
+  .accent i:nth-child(1) { height: 20px; }
+  .accent i:nth-child(2) { height: 44px; background: var(--blue); }
+  .accent i:nth-child(3) { height: 12px; }
+  .accent i:nth-child(4) { height: 32px; background: var(--orange); }
+
+  .bottom {
+    position: absolute;
+    left: 120px;
+    right: 120px;
+    bottom: 74px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding-top: 24px;
+    border-top: 1px solid var(--hairline);
+    font-family: "IBM Plex Mono", monospace;
+    font-size: 15px;
+    letter-spacing: .26em;
+    color: rgba(244, 241, 233, .38);
+    text-transform: uppercase;
+  }
+  .bottom .site { color: rgba(244, 241, 233, .6); }
+</style>
+</head>
+<body>
+  <main class="frame">
+    <div class="topline">
+      <span class="dot"></span>
+      <span>DeepSeek Signal</span>
+      <span class="rule"></span>
+      <span class="right">Brand Mark / 01</span>
+    </div>
+
+    <div class="icon-stage" aria-label="DeepSeek 观测站站点图标">
+      <div class="icon-shell">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="DeepSeek 观测站图标">
+          <rect width="64" height="64" fill="#F4F1E9"/>
+          <g transform="translate(9 12)">
+            <rect x="0" y="23" width="7" height="17" fill="#10181D"/>
+            <rect x="13" y="0" width="7" height="40" fill="#1E4CF0"/>
+            <rect x="26" y="30" width="7" height="10" fill="#10181D"/>
+            <rect x="39" y="12" width="7" height="28" fill="#D9481C"/>
+          </g>
+        </svg>
+      </div>
+    </div>
+
+    <div class="wordmark">
+      <span class="latin">DeepSeek</span>
+      <span class="cn">观测站</span>
+      <span class="dot">.</span>
+    </div>
+
+    <div class="tagline"><span class="em">变化</span>，值得被看见。</div>
+
+    <div class="accent" aria-hidden="true">
+      <i></i><i></i><i></i><i></i>
+    </div>
+
+    <div class="bottom">
+      <span>DeepSeek Watch</span>
+      <span class="site">deepseek-watch.pages.dev</span>
+    </div>
+  </main>
+</body>
+</html>

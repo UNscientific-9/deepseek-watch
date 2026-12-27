@@ -2,8 +2,6 @@
 Description=DeepSeek Watch Station push (watchsite -> Cloudflare Pages / D1)
 Wants=network-online.target
 After=network-online.target
-# 推送成功后立即启动发布后复核；复核失败不影响网站，5 分钟 timer 兜底。
-OnSuccess=deepseek-recheck.service
 
 [Service]
 Type=oneshot

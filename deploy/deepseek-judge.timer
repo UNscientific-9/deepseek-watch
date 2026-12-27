@@ -1,0 +1,16 @@
+[Unit]
+Description=每 1 分钟消费一次待判读队列
+
+[Timer]
+# 每整分钟一次。队列为空时进程几毫秒就退出，开销可以忽略；
+# 上一次判读还没跑完时 systemd 不会起第二个实例（oneshot 不并发），
+# 加上 judge.lock 双保险，绝不会两个进程同时判同一条事件。
+OnCalendar=*:*:00
+RandomizedDelaySec=0
+AccuracySec=10s
+# 关机期间错过的触发不需要补：队列在库里，起来之后下一分钟自然会消费。
+Persistent=false
+Unit=deepseek-judge.service
+
+[Install]
+WantedBy=timers.target

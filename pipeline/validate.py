@@ -1,30 +1,24 @@
-"""AI 终审答案的纯代码校验器（口径 D34 / D35）。
+"""判读答案的形状校验（2026-12-10 大幅瘦身，771 → 约 170 行）。
 
-只做十项可机械判定的检查，不调用第二个 AI、不联网、不读写数据库。
-`validate()` 永远返回原因列表，不抛异常：答案再烂，也要让上层拿到「哪里不合格」，
-而不是让流水线在解析阶段崩掉。
+只做一件事：保证落库 / 上站 / 通知拿到的字段存在、类型对得上。
+写得够不够具体、省流几条、结论多长、级别准不准 —— 全部交给判读提示词，
+由模型自己把握，代码不再打分。
 
-检查项（与 STEP-01 一一对应）：
-    1. 省流条数 1~20，重复条目不合格
-    2. 省流每条 10~30 字（去掉首尾空白后）
-    3. 省流 / 影响 / 建议不得出现模糊措辞
-    4. 省流不得把字数、行数、构建文件名当变化（有逐字证据支撑的除外）
-    5. 证据必须非空，claim / quote / locator 齐全，quote 逐字存在于 locator 处
-    6. 证据包有用户可见变化时，不能判 0 级还说「无可见变化」
-    7. 仅有技术变化（tech_only）时说「无可见变化」，级别必须是 0（D29）
-    8. level 必须是 0~3
-    9. 规则初判 1/2 级且信号涉及重大主题时，major_topic.hit 必须为 true（D42）
-    10. no_change_check.answer 非空；本轮不完整时不能回答「没有变化」（D27 / D24）
+为什么砍掉质量检查（用户 2026-12-10 拍板「把 diff 交给模型，不再替它兜底」）：
+质量检查误杀的代价是「一条真实变化永远不上站」，放过的代价只是「措辞一般」。
+两者不对称；而检查器自己出问题（规则和提示词不同步、字数卡太死、白名单漏了新
+类型）的频率，比模型写坏答案高得多——防模型出问题的装置比模型更容易出问题。
+
+保留的理由只有一条：publish / notify / 站点直接按下标取这些字段，缺一个就是线上
+500 或空卡片，所以形状必须挡在落库之前。
 """
 
 from __future__ import annotations
 
 import re
 
-# ---------------------------------------------------------------- 规则常量
-
-# 展示给用户的字段里不许出现的模糊措辞（D35）。evidence.quote 是逐字原文，
-# 允许出现这些词，所以本模块只扫省流 / 影响 / 建议，不扫证据。
+# 展示给用户的字段里不想要的模糊措辞（D35）。现在只用于 judge_answers 生成
+# 免模型的直接答案时避开这些词，不再作为校验项。
 FUZZY_WORDS = (
     "可能",
     "大概",
@@ -36,143 +30,207 @@ FUZZY_WORDS = (
     "或许是",
 )
 
-# 「改了 N 个字 / N 行 / main.abc123.js」这类纯技术描述。命中后还要看有没有
-# 证据支撑；只有在「既含技术量词、又找不到任何 evidence 支撑」时才判不合格。
-# 数字 / 构建产物两个分支前的负向后顾是性能护栏：AI 输出异常时省流条目可能很长，
-# 没有锚点会在长字母、长数字串上逐位回溯成 O(n²)（实测 4 万字符耗时 36 秒），
-# 加上后只从词元边界开始尝试，正常文本的匹配结果不变。
-TECH_QUANTIFIER_RE = re.compile(
-    # 改了 12 个字 / 删除了 30 行 / 新增 5 个字符
-    r"(?:改|修改|新增|删除|删掉|变更|变动|调整|更新)[了过]?\s*\d+\s*"
-    r"(?:个)?(?:字|字符|行|字节)"
-    # 12 个字的变化 / 30 行的差异
-    r"|(?<![0-9])\d+\s*(?:个)?(?:字|字符|行|字节)\s*(?:的)?(?:改动|变化|修改|差异|变更)"
-    # 任何「N 个字 / N 行 / N 字节」的量词
-    r"|(?<![0-9])\d+\s*(?:个)?(?:字|字符|行|字节)"
-    # main.js / main.abc123.js / chunk-vendor.css / index-4f2a.mjs
-    r"|(?:main|index|app|chunk|vendor|runtime|polyfills)"
-    r"(?:[.\-_][A-Za-z0-9_-]+)*\.(?:js|css|mjs)"
-    # 任意带哈希的构建产物：vendor.abc123.js
-    r"|(?<![A-Za-z0-9_.-])[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.[0-9a-f]{6,}\.(?:js|css|mjs)",
-    re.I,
+# 省流单条的最短字数：judge_answers 生成直接答案时用它决定要不要补一句，
+# 不再作为校验项（上限、条数、段数对齐全部删掉）。
+SUMMARY_MIN_CHARS = 5
+
+# 空泛标题（2026-12-03 用户拍板）：标题必须含具体对象（页面名 / 接口名 / 功能名 / 版本号）。
+# 现在只用于 judge_answers 生成直接答案时避开这几类写法，不再拦模型的答案。
+VAGUE_TITLE_PATTERNS = (
+    # 「XX 页面更新」「XX 页面有变化」：只说了对象，没说变了什么
+    re.compile(r"页面(?:已|有)?(?:更新|变化|改动)[。.]?$"),
+    # 「检测到 3 处变化」「检测到若干变化」「检测到变化」
+    re.compile(r"检测到\s*(?:\d+\s*处?|若干处?|多处?|一些)?\s*(?:变化|改动|更新)"),
+    # 「界面变化无法确认」
+    re.compile(r"无法确认"),
+    # 「仅有技术变化」「只有技术层面改动」「纯技术变化」
+    re.compile(r"(?:仅|只|纯)(?:有|是)?(?:技术(?:变化|变更|改动)|技术层面)"),
+    # 整条标题只有「更新 / 有变化 / 内容更新」这种没有对象的说法
+    re.compile(r"^(?:内容|页面)?(?:有)?(?:更新|变化|改动)$"),
 )
 
-# 结论里出现这些写法，表示「没有用户可见变化」。用正则而不是固定子串：
-# - 允许「任何 / 明显 / 用户可见的」等修饰；
-# - 用负向后顾避开「有没有变化」「有无变化」「是否没有变化」「并不是没有变化」；
-# - 不匹配「价格没有变化」这类只描述某个方面的句子（中间隔了内容词）。
-NO_VISIBLE_CHANGE_RE = re.compile(
-    r"(?<![有否])(?<!不是)(?<!并非)(?<!绝非)(?<!不算)"
-    r"(?:"
-    r"(?:没有|没|无)(?:发生|出现|检测到|发现)?(?:任何)?"
-    r"(?:明显|显著|实质)?(?:用户可见的?|可见的?)?变化"
-    r"|未(?:发现|检测到|见|发生)(?:任何)?(?:明显|显著|实质)?"
-    r"(?:用户可见的?|可见的?)?变化"
-    r")"
-    r"(?!吗)"
+# 对外标题（省流第 1 条）里不想要的原文碎片：站点 / RSS / 邮件 / QQ 首行都用它。
+# 同样只用于 judge_answers 生成直接答案时避开，不再拦模型的答案。
+RAW_TITLE_PATTERNS = (
+    re.compile(r"[\u3040-\u30ff\uac00-\ud7af]"),
+    re.compile(r"\.(?:js|css|mjs)\b|_next/|/static/"),
+    re.compile(r"\b[0-9a-f]{8,}\b"),
+    re.compile(r"\d[\d,]*\s*(?:字节|KB|MB|kB)"),
 )
 
-# no_change_check.answer 里出现这些写法，表示 AI 在回答「这轮没有变化」。
-# 同样用负向后顾避开「有没有变化 / 有无变化 / 是否没有变化」这类反问或否定。
-NO_CHANGE_ANSWER_RE = re.compile(
-    r"(?<![有否])(?<!不是)(?<!并非)(?<!绝非)(?<!不算)"
-    r"(?:"
-    r"(?:没有|没|无)(?:发生|出现|检测到|发现)?(?:任何)?"
-    r"(?:明显|显著|实质)?(?:的)?变化"
-    r"|未(?:发现|检测到|见|发生)(?:任何)?(?:明显|显著|实质)?(?:的)?变化"
-    r"|(?:与|和)(?:上|前)一?轮(?:完全)?(?:一致|相同|一样)"
-    r")"
-    r"(?!吗)"
-)
+# 省流字数按中文习惯数「字」：汉字 1 个算 1 字，连续的英文 / 数字串算 1 个字，
+# 中文标点与空白不计数（2026-12-03 用户拍板，口径 D34）。直接用 len() 会把
+# tool_update / addition-only / 24.4 逐字母算成十几个字，正常的短句也被判超长。
+_CJK_IDEOGRAPH = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_CJK_PUNCT = re.compile(r"[\u3000-\u303f\uff00-\uffef]")
 
-# D42 重大主题关键词。命中任何一个，规则初判为 1/2 级时 AI 必须把
-# major_topic.hit 置为 true（逐条复核过）。
-MAJOR_TOPIC_KEYWORDS = (
-    "新模型",
-    "发布",
-    "价格",
-    "计费",
-    "额度",
-    "限流",
-    "rate limit",
-    "接口",
-    "契约",
-    "下线",
-    "废弃",
-    "deprecat",
-    "breaking",
-)
 
-SUMMARY_MIN_COUNT = 1
-SUMMARY_MAX_COUNT = 20
-SUMMARY_MIN_CHARS = 10
-SUMMARY_MAX_CHARS = 30
+def count_summary_chars(text: str) -> int:
+    """按中文习惯数省流字数：汉字 1 个 1 字，连续英文 / 数字串 1 个字，标点空白不算。"""
+    total = 0
+    in_run = False
+    for char in text:
+        if _CJK_IDEOGRAPH.match(char):
+            total += 1
+            in_run = False
+        elif char.isspace() or _CJK_PUNCT.match(char):
+            in_run = False
+        elif not in_run:
+            total += 1
+            in_run = True
+    return total
 
 
 # ---------------------------------------------------------------- 入口
 
+# 下游直接取用的字段：publish / notify / 站点缺一个就渲染不出来。
+REQUIRED_FIELDS = ("level", "title", "summary_points", "conclusion",
+                   "analysis", "impacts", "evidence")
 
-def validate(answer: dict, *, package: dict, rule_level: int) -> list[str]:
-    """返回不合格原因列表；空列表表示合格。
+# 判读结果落库 / 上站前的密钥模式扫描（SEC-1）：扫描所有会进入站点 / RSS / 邮件
+# 的模型文本，包括 evidence.quote（引文同样上站）与旧版 analysis.impact/advice。
+_SECRET_PATTERNS = (
+    ("私钥", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("API key", re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}")),
+    ("Bearer token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*", re.I)),
+    ("云访问密钥", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("GitHub token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
+)
 
-    答案或证据包无论是什么形状都不抛异常，只把问题变成原因返回。
-    """
+# 「疑似密钥赋值」按「字段名 + 值形态」逐条判断，不再用一条全局正则硬扫：
+#  - 字段名兼容 camelCase / snake_case / 前缀（clientSecret、dbPassword、myApiKey）；
+#  - 值允许 base64 `=` 填充；太短（<20）不当密钥，避免把文档占位符和路由名误杀；
+#  - 排除 JS 成员表达式（i.projectsDshKeyNotAllowed2）、路径/URL 和常见占位词。
+_ASSIGN_RE = re.compile(
+    r"(?P<name>[A-Za-z_$][A-Za-z0-9_$.-]*)\s*[:=]\s*"
+    r"(?P<value>\"[^\"\n]{1,500}\"|'[^'\n]{1,500}'|[^\s,;)}\]]+)")
+_ASSIGN_KEYWORDS = ("apikey", "accesstoken", "secret", "password", "passwd")
+_SECRET_VALUE_RE = re.compile(r"[A-Za-z0-9._~+/=-]{20,}$")
+_MEMBER_EXPR_RE = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$")
+_PLACEHOLDER_HINTS = (
+    "your", "example", "placeholder", "changeme", "change_me", "dummy",
+    "sample", "xxxx", "here", "todo", "redacted", "***",
+)
+
+
+def _looks_secret_assignment(text: str) -> bool:
+    for match in _ASSIGN_RE.finditer(text):
+        name = re.sub(r"[^a-z0-9]", "", match.group("name").lower())
+        if not name.endswith(_ASSIGN_KEYWORDS):
+            continue
+        raw = match.group("value")
+        quoted = len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'"
+        value = raw[1:-1] if quoted else raw
+        if len(value) < 20 or not _SECRET_VALUE_RE.fullmatch(value):
+            continue
+        if value.startswith(("/", "./", "../", "http://", "https://")):
+            continue
+        low = value.lower()
+        if any(hint in low for hint in _PLACEHOLDER_HINTS):
+            continue
+        if _MEMBER_EXPR_RE.fullmatch(value) and len(value) < 120:
+            continue
+        return True
+    return False
+
+
+def secret_leaks(answer: dict) -> list[str]:
+    """返回疑似密钥泄露的位置与类型（不返回密钥原文）；空列表表示未命中。"""
     data = _as_dict(answer)
-    pkg = _as_dict(package)
+    fields: list[tuple[str, str]] = []
+
+    def add(path: str, value: object) -> None:
+        if isinstance(value, str) and value:
+            fields.append((path, value))
+
+    add("title", data.get("title"))
+    add("conclusion", data.get("conclusion"))
+    for key in ("summary_points", "impacts", "impact", "advice"):
+        value = data.get(key)
+        if isinstance(value, list):
+            for index, item in enumerate(value, 1):
+                add(f"{key}[{index}]", item)
+        else:
+            add(key, value)
+    analysis = data.get("analysis")
+    if isinstance(analysis, dict):
+        for key in ("impact", "advice"):
+            add("analysis." + key, analysis.get(key))
+    sections = analysis.get("sections") if isinstance(analysis, dict) else None
+    if isinstance(sections, list):
+        for index, section in enumerate(sections, 1):
+            if isinstance(section, dict):
+                add(f"analysis.sections[{index}].title", section.get("title"))
+                add(f"analysis.sections[{index}].text", section.get("text"))
+    evidence = data.get("evidence")
+    if isinstance(evidence, list):
+        for index, item in enumerate(evidence, 1):
+            if isinstance(item, dict):
+                add(f"evidence[{index}].claim", item.get("claim"))
+                add(f"evidence[{index}].quote", item.get("quote"))
+    no_change = data.get("no_change_check")
+    if isinstance(no_change, dict):
+        add("no_change_check.answer", no_change.get("answer"))
+        basis = no_change.get("basis")
+        if isinstance(basis, list):
+            for index, item in enumerate(basis, 1):
+                add(f"no_change_check.basis[{index}]", item)
+    major = data.get("major_topic")
+    if isinstance(major, dict):
+        add("major_topic.why", major.get("why"))
+    hits: list[str] = []
+    for path, text in fields:
+        matched = False
+        for label, pattern in _SECRET_PATTERNS:
+            if pattern.search(text):
+                hits.append(path + "（" + label + "）")
+                matched = True
+                break
+        if not matched and _looks_secret_assignment(text):
+            hits.append(path + "（疑似密钥赋值）")
+    return hits
+
+
+def validate(answer: dict) -> list[str]:
+    """返回形状不合格的原因列表；空列表表示可以落库。"""
+    data = _as_dict(answer)
     reasons: list[str] = []
-
-    _check_summary_count(data, reasons)
-    _check_summary_length(data, reasons)
-    _check_fuzzy_words(data, reasons)
-    _check_tech_quantifier(data, reasons)
-    _check_evidence(data, pkg, reasons)
-    _check_reverse_consistency(data, pkg, reasons)
-    _check_tech_only_level(data, pkg, reasons)
-    _check_level(data, reasons)
-    _check_major_topic(data, pkg, rule_level, reasons)
-    _check_no_change(data, pkg, reasons)
-
+    for key in REQUIRED_FIELDS:
+        if key not in data:
+            _add(reasons, "缺少字段 " + key)
+    if not _is_level(data.get("level")):
+        _add(reasons, "level 必须是 0~3 的整数（当前 %r）" % (data.get("level"),))
+    for key in ("title", "conclusion"):
+        value = data.get(key)
+        if not isinstance(value, str) or not value.strip():
+            _add(reasons, key + " 必须是非空字符串")
+    summary_points = data.get("summary_points")
+    if not isinstance(summary_points, list) or not any(
+            isinstance(item, str) and item.strip() for item in summary_points):
+        _add(reasons, "summary_points 必须是非空列表，且至少有一条非空字符串")
+    analysis = data.get("analysis")
+    sections = analysis.get("sections") if isinstance(analysis, dict) else None
+    if not isinstance(sections, list) or not sections:
+        _add(reasons, "analysis.sections 必须是非空列表")
+    elif any(not isinstance(item, dict) or not str(item.get("text") or "").strip()
+             for item in sections):
+        _add(reasons, "analysis.sections 每段都要有 text")
+    for key in ("impacts", "evidence"):
+        if not isinstance(data.get(key), list):
+            _add(reasons, key + " 必须是列表")
     return reasons
 
 
-# ---------------------------------------------------------------- 通用小工具
+# ---------------------------------------------------------------- 小工具
 
 
 def _as_dict(value: object) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _as_list(value: object) -> list:
-    return value if isinstance(value, list) else []
-
-
-def _brief(value: object, limit: int = 60) -> str:
-    """把任意值压成一句短的可读文本，避免原因里带出整段正文。"""
-    if isinstance(value, str):
-        text = value.strip().replace("\n", " ")
-    else:
-        try:
-            text = repr(value)
-        except Exception:
-            text = type(value).__name__
-    if len(text) > limit:
-        text = text[:limit] + "…"
-    return text
-
-
 def _add(reasons: list[str], message: str) -> None:
     if message not in reasons:
         reasons.append(message)
-
-
-def _compact(text: str) -> str:
-    """去掉所有空白，用于短语匹配（不改变原文，只用于判断）。"""
-    return re.sub(r"\s+", "", text)
-
-
-def _summary_points(answer: dict) -> list:
-    value = answer.get("summary_points")
-    return value if isinstance(value, list) else []
 
 
 def _is_level(value: object, expected: int | None = None) -> bool:
@@ -181,387 +239,3 @@ def _is_level(value: object, expected: int | None = None) -> bool:
     if expected is None:
         return 0 <= value <= 3
     return value == expected
-
-
-# ---------------------------------------------------------------- 1. 省流条数
-
-
-def _check_summary_count(answer: dict, reasons: list[str]) -> None:
-    value = answer.get("summary_points")
-    if not isinstance(value, list):
-        _add(reasons, "省流 summary_points 必须是列表")
-        return
-
-    count = len(value)
-    if not (SUMMARY_MIN_COUNT <= count <= SUMMARY_MAX_COUNT):
-        _add(
-            reasons,
-            f"省流条数必须是 {SUMMARY_MIN_COUNT}~{SUMMARY_MAX_COUNT} 条（当前 {count} 条）",
-        )
-
-    seen: set[str] = set()
-    for index, point in enumerate(value, 1):
-        if not isinstance(point, str):
-            _add(reasons, f"省流第 {index} 条必须是字符串")
-            continue
-        key = point.strip()
-        if key in seen:
-            _add(reasons, f"省流条目重复：{_brief(key)}")
-        else:
-            seen.add(key)
-
-
-# ---------------------------------------------------------------- 2. 省流字数
-
-
-def _check_summary_length(answer: dict, reasons: list[str]) -> None:
-    for index, point in enumerate(_summary_points(answer), 1):
-        if not isinstance(point, str):
-            continue
-        length = len(point.strip())
-        if not (SUMMARY_MIN_CHARS <= length <= SUMMARY_MAX_CHARS):
-            _add(
-                reasons,
-                f"省流第 {index} 条字数 {length}，要求 "
-                f"{SUMMARY_MIN_CHARS}~{SUMMARY_MAX_CHARS} 字",
-            )
-
-
-# ---------------------------------------------------------------- 3. 空话词
-
-
-def _check_fuzzy_words(answer: dict, reasons: list[str]) -> None:
-    for index, point in enumerate(_summary_points(answer), 1):
-        if not isinstance(point, str):
-            continue
-        for word in FUZZY_WORDS:
-            if word in point:
-                _add(reasons, f"省流第 {index} 条含模糊措辞「{word}」")
-
-    for key, label in (("impact", "影响"), ("advice", "建议")):
-        value = answer.get(key)
-        if not isinstance(value, str):
-            continue
-        for word in FUZZY_WORDS:
-            if word in value:
-                _add(reasons, f"{label}含模糊措辞「{word}」")
-
-
-# ---------------------------------------------------------------- 4. 技术量词
-
-
-def _check_tech_quantifier(answer: dict, reasons: list[str]) -> None:
-    evidence = answer.get("evidence")
-    for index, point in enumerate(_summary_points(answer), 1):
-        if not isinstance(point, str):
-            continue
-        if not _tech_quantifiers(point):
-            continue
-        if _evidence_supports(point, evidence):
-            continue
-        _add(reasons, f"省流第 {index} 条把技术量词当变化且无证据支撑：{_brief(point)}")
-
-
-def _tech_quantifiers(text: str) -> list[str]:
-    """省流里的技术量词，排除「第 12 行」这种位置引用。"""
-    found: list[str] = []
-    for match in TECH_QUANTIFIER_RE.finditer(text):
-        if _is_line_locator(text, match.start()):
-            continue
-        found.append(match.group(0).strip())
-    return found
-
-
-def _is_line_locator(text: str, start: int) -> bool:
-    """「第 12 行」是位置，不是「改了 12 行」这种变化量。"""
-    index = start - 1
-    while index >= 0 and text[index].isspace():
-        index -= 1
-    return index >= 0 and text[index] == "第"
-
-
-def _evidence_supports(point: str, evidence: object) -> bool:
-    """省流里的技术描述有没有对应的证据条目。
-
-    保守做法：只有证据的 claim / quote 与省流条目（或其中的技术片段）存在
-    字面重合，才算「有支撑」。宁可漏放一条技术描述，也不误伤有证据的结论。
-    「本次」这种过短的 claim 不算支撑，必须至少 4 个字或包含技术片段。
-    """
-    text = point.strip()
-    if not text or not isinstance(evidence, list):
-        return False
-
-    tokens = _tech_quantifiers(text)
-    if not tokens:
-        return False
-
-    for item in evidence:
-        if not isinstance(item, dict):
-            continue
-        for key in ("claim", "quote"):
-            candidate = item.get(key)
-            if not isinstance(candidate, str):
-                continue
-            candidate = candidate.strip()
-            if not candidate:
-                continue
-            if text in candidate:
-                return True
-            if len(candidate) >= 4 and candidate in text:
-                return True
-            if any(token in candidate for token in tokens):
-                return True
-    return False
-
-
-# ---------------------------------------------------------------- 5. 证据可追溯
-
-
-def _check_evidence(answer: dict, package: dict, reasons: list[str]) -> None:
-    evidence = answer.get("evidence")
-    if not isinstance(evidence, list) or not evidence:
-        _add(reasons, "证据不能为空：至少需要一条 claim / quote / locator")
-        return
-
-    texts = package.get("texts")
-    if not isinstance(texts, dict):
-        texts = {}
-        _add(reasons, "证据包 texts 必须是 {locator: 原文} 字典")
-
-    for index, item in enumerate(evidence, 1):
-        if not isinstance(item, dict):
-            _add(reasons, f"证据第 {index} 条必须是对象")
-            continue
-
-        claim = item.get("claim")
-        quote = item.get("quote")
-        locator = item.get("locator")
-
-        missing = [
-            name
-            for name, value in (("claim", claim), ("quote", quote), ("locator", locator))
-            if not isinstance(value, str) or not value.strip()
-        ]
-        if missing:
-            _add(reasons, f"证据第 {index} 条缺少 {' / '.join(missing)}")
-            continue
-
-        if locator not in texts:
-            _add(reasons, f"证据第 {index} 条 locator 不在证据包 texts 中：{_brief(locator)}")
-            continue
-
-        source = texts[locator]
-        if not isinstance(source, str):
-            _add(reasons, f"证据第 {index} 条 locator 对应原文不是字符串：{_brief(locator)}")
-            continue
-
-        # 只放宽首尾空白；中间必须逐字一致，不做模糊匹配。
-        if quote.strip() not in source:
-            _add(reasons, f"证据第 {index} 条 quote 不是 locator 处的逐字原文：{_brief(locator)}")
-
-
-# ---------------------------------------------------------------- 6/7. 反向一致性
-
-
-def _check_reverse_consistency(answer: dict, package: dict, reasons: list[str]) -> None:
-    visible = package.get("visible_changes")
-    if not isinstance(visible, list):
-        return
-    visible_texts = [item.strip() for item in visible if isinstance(item, str) and item.strip()]
-    if not visible_texts:
-        return
-    if not _is_level(answer.get("level"), 0):
-        return
-
-    label, phrase = _find_no_visible_change(answer)
-    if phrase:
-        _add(
-            reasons,
-            f"证据包有 {len(visible_texts)} 项用户可见变化，"
-            f"结论（{label}）却说「{phrase}」并判 0 级",
-        )
-
-
-def _check_tech_only_level(answer: dict, package: dict, reasons: list[str]) -> None:
-    if package.get("tech_only") is not True:
-        return
-
-    label, phrase = _find_no_visible_change(answer)
-    if not phrase:
-        return
-    if _is_level(answer.get("level"), 0):
-        return
-
-    _add(
-        reasons,
-        f"证据包只有技术变化（tech_only），结论（{label}）说「{phrase}」时"
-        f"级别必须是 0（当前 {_brief(answer.get('level'))}）",
-    )
-
-
-def _conclusion_texts(answer: dict) -> list[tuple[str, str]]:
-    """会展示给用户的结论性文本：省流、影响、建议、详细分析、D27 回答。"""
-    out: list[tuple[str, str]] = []
-    for index, point in enumerate(_summary_points(answer), 1):
-        if isinstance(point, str):
-            out.append((f"省流第 {index} 条", point))
-
-    for key, label in (("impact", "影响"), ("advice", "建议")):
-        value = answer.get(key)
-        if isinstance(value, str):
-            out.append((label, value))
-
-    analysis = _as_dict(answer.get("analysis"))
-    for index, section in enumerate(_as_list(analysis.get("sections")), 1):
-        if not isinstance(section, dict):
-            continue
-        title = section.get("title")
-        if isinstance(title, str):
-            out.append((f"分析第 {index} 节标题", title))
-        text = section.get("text")
-        if isinstance(text, str):
-            out.append((f"分析第 {index} 节正文", text))
-
-    check = _as_dict(answer.get("no_change_check"))
-    check_answer = check.get("answer")
-    if isinstance(check_answer, str):
-        out.append(("反向核对", check_answer))
-    return out
-
-
-def _find_no_visible_change(answer: dict) -> tuple[str, str]:
-    for label, text in _conclusion_texts(answer):
-        phrase = _regex_hit(text, NO_VISIBLE_CHANGE_RE)
-        if phrase:
-            return label, phrase
-    return "", ""
-
-
-def _regex_hit(text: str, pattern: re.Pattern[str]) -> str:
-    """去掉空白后做正则匹配；返回命中的原文片段。"""
-    match = pattern.search(_compact(text))
-    return match.group(0) if match else ""
-
-
-# ---------------------------------------------------------------- 8. 级别
-
-
-def _check_level(answer: dict, reasons: list[str]) -> None:
-    level = answer.get("level")
-    if not _is_level(level):
-        _add(reasons, f"level 必须是 0~3 的整数（当前 {_brief(level)}）")
-
-
-# ---------------------------------------------------------------- 9. D42 重大主题
-
-
-def _check_major_topic(
-    answer: dict, package: dict, rule_level: int, reasons: list[str]
-) -> None:
-    if rule_level not in (1, 2):
-        return
-
-    hits = _major_topic_hits(_signal_text(package.get("signals")))
-    if not hits:
-        return
-
-    major = answer.get("major_topic")
-    hit = major.get("hit") if isinstance(major, dict) else None
-    if hit is True:
-        return
-
-    _add(
-        reasons,
-        f"规则初判为 {rule_level} 级且信号出现重大主题关键词（{'、'.join(hits)}），"
-        "major_topic.hit 必须为 true",
-    )
-
-
-# 信号里真正承载「变化内容」的字段，按优先级排列。
-_CONTENT_FIELD_GROUPS = (
-    # sensitive_text 是比对层给出的全量差异；只用 added_lines / removed_lines
-    # （前 20 行）会让第 25 行才出现的「新模型 / 价格 / 限流」绕过 D42 复核闸门。
-    ("sensitive_text",),
-    ("added_lines", "removed_lines"),
-    ("added", "removed"),
-    ("before", "after"),
-)
-
-
-def _signal_text(signals: object) -> str:
-    if not isinstance(signals, list):
-        return ""
-    parts: list[str] = []
-    for signal in signals:
-        parts.extend(_signal_strings(signal))
-    return " ".join(parts)
-
-
-def _signal_strings(signal: object) -> list[str]:
-    """优先看真正变化的内容；没有内容字段时才看 detail 等元数据。
-
-    compare 的 banner / frontend_visible 信号里，detail 是「新增 N 条、下线 0 条」
-    这类统计文案；直接扫会把「下线 0 条」误当成重大主题。
-    """
-    if not isinstance(signal, dict):
-        return _strings_in(signal)
-
-    for keys in _CONTENT_FIELD_GROUPS:
-        if any(key in signal for key in keys):
-            content: list[str] = []
-            for key in keys:
-                content.extend(_strings_in(signal.get(key)))
-            # 空字符串不算「有内容」：否则 sensitive_text="" 会短路，让后面的
-            # added_lines / before/after 永远轮不到。
-            content = [item for item in content if item.strip()]
-            if content:
-                return content
-    return _strings_in(signal)
-
-
-def _strings_in(value: object, depth: int = 0) -> list[str]:
-    """递归取出信号里的所有字符串，避免漏掉 added_lines 这类嵌套字段。"""
-    if depth > 6:
-        return []
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, (list, tuple)):
-        out: list[str] = []
-        for item in value:
-            out.extend(_strings_in(item, depth + 1))
-        return out
-    if isinstance(value, dict):
-        out = []
-        for item in value.values():
-            out.extend(_strings_in(item, depth + 1))
-        return out
-    return []
-
-
-def _major_topic_hits(text: str) -> list[str]:
-    # rate_limit / rate-limit 和 rate limit 视为同一个词。
-    normalized = re.sub(r"[\s_\-]+", " ", text.lower())
-    return [keyword for keyword in MAJOR_TOPIC_KEYWORDS if keyword.lower() in normalized]
-
-
-# ---------------------------------------------------------------- 10. D27 反向核对
-
-
-def _check_no_change(answer: dict, package: dict, reasons: list[str]) -> None:
-    check = answer.get("no_change_check")
-    if not isinstance(check, dict):
-        _add(reasons, "no_change_check 必须是对象，且 answer 不能为空")
-        return
-
-    text = check.get("answer")
-    if not isinstance(text, str) or not text.strip():
-        _add(reasons, "no_change_check.answer 不能为空")
-        return
-
-    # 只有全部比完且全部成功时才允许说「这轮没有变化」（D24）。
-    if package.get("complete") is True:
-        return
-
-    phrase = _regex_hit(text, NO_CHANGE_ANSWER_RE)
-    if phrase:
-        _add(reasons, f"本轮没有比完（complete=false），不能回答「{phrase}」")

@@ -2,9 +2,10 @@
 import { SITE_NAME, sourceLabel } from "./constants.js";
 import {
   arrayOr, attr, detailLevelBlock, esc, eventQuality, formatDate, formatNumber,
-  formatReleaseDay, headingText, isoTimestamp, layout, objectOr, qualityBadgeForEvent,
+  formatReleaseDay, headingText, isoTimestamp, layout, objectOr,
   recordOrNull, renderLevelDecision, reviewNotice, sectionHead, svg, text,
 } from "./render-common.js";
+import { safeHttpUrl } from "./url.js";
 
 const orText = (value) => String(value || "").trim();
 
@@ -87,9 +88,12 @@ function versionLinesFromEvent(event) {
   const lines = [];
   if (oldVersion && newVersion && oldVersion !== newVersion) lines.push(`应用版本：${oldVersion} → ${newVersion}`);
   const analysis = objectOr(event?.payload?.analysis);
+  // 结论 / 影响也参与版本号识别：模板改版后版本号可能只出现在这两处。
   const texts = [
     event?.summary, event?.payload?.what_changed, analysis.tldr, analysis.overview,
+    analysis.conclusion,
     ...arrayOr(analysis.tldr_points), ...arrayOr(analysis.visible_changes),
+    ...arrayOr(analysis.impacts),
     ...(Array.isArray(analysis.sections) ? analysis.sections.flatMap((section) => arrayOr(section?.paragraphs)) : []),
   ];
   const pairs = [];
@@ -111,10 +115,11 @@ function sanitizeVersionDisplay(event) {
   const rawAnalysis = clone.payload.analysis;
   const analysis = rawAnalysis && typeof rawAnalysis === "object" ? { ...rawAnalysis } : null;
   if (analysis) {
-    for (const key of ["tldr", "overview"]) {
+    // 结论 / 影响也要清：版本号只留在证据区（与省流同一口径）。
+    for (const key of ["tldr", "overview", "conclusion"]) {
       if (typeof analysis[key] === "string") analysis[key] = stripVersionSentences(analysis[key]);
     }
-    for (const key of ["tldr_points", "visible_changes"]) {
+    for (const key of ["tldr_points", "visible_changes", "impacts"]) {
       if (Array.isArray(analysis[key])) analysis[key] = analysis[key].map((item) => stripVersionSentences(item)).filter(Boolean);
     }
     if (Array.isArray(analysis.sections)) {
@@ -171,6 +176,8 @@ export function kindLabel(kind) {
 }
 
 // diff：把 unified diff 转成左右两列；连续删除/新增按相似度配对，配不上就单列。
+// 只渲染真正的 + / - 行：上下文行是 unified diff 为了定位补的，读者要的是「改了什么」，
+// 满屏未改动的行会把改动本身淹掉。位置信息由 @@ 头保留，不需要靠上下文行体现。
 
 function normalizeLegacyDiff(raw) {
   const source = String(raw ?? "");
@@ -204,14 +211,64 @@ function formatBytes(bytes) {
 function isRemovedLine(line) { return (line.startsWith("-") || line.startsWith("－")) && !line.startsWith("---"); }
 function isAddedLine(line) { return (line.startsWith("+") || line.startsWith("＋")) && !line.startsWith("+++"); }
 
+// hunk 内的行数由 `@@ -a,b +c,d @@` 决定：b 是旧侧行数、d 是新侧行数，上下文行同时计入两侧。
+// 只按前缀判断会把正文里以 `--` / `++` 开头、diff 后变成 `---` / `+++` 的
+// 删除/新增行当成文件头丢掉；hunk 边界是唯一可靠的区分依据。
+function hunkLineCounts(line) {
+  const match = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+  if (!match) return { old: 0, new: 0 };
+  return {
+    old: match[1] === undefined ? 1 : Number(match[1]),
+    new: match[2] === undefined ? 1 : Number(match[2]),
+  };
+}
+
+// 逐行判断是 hunk 头、正文增删还是上下文；两侧计数分别消耗，避免上下文行被双算。
+function* walkDiffLines(normalized) {
+  let oldRemaining = 0;
+  let newRemaining = 0;
+  for (const line of normalized.split("\n")) {
+    if (!line) {
+      if (oldRemaining > 0) oldRemaining -= 1;
+      if (newRemaining > 0) newRemaining -= 1;
+      continue;
+    }
+    if (line.startsWith("@@")) {
+      const counts = hunkLineCounts(line);
+      oldRemaining = counts.old;
+      newRemaining = counts.new;
+      yield { line, type: "hunk" };
+      continue;
+    }
+    if (line.startsWith("\\")) continue;
+    const inHunk = oldRemaining > 0 || newRemaining > 0;
+    let type;
+    if (inHunk) {
+      if (line.startsWith("-")) type = "del";
+      else if (line.startsWith("+")) type = "add";
+      else type = "context";
+    } else if (isRemovedLine(line)) type = "del";
+    else if (isAddedLine(line)) type = "add";
+    else type = "context";
+    if (inHunk) {
+      if (type === "del") oldRemaining = Math.max(0, oldRemaining - 1);
+      else if (type === "add") newRemaining = Math.max(0, newRemaining - 1);
+      else {
+        oldRemaining = Math.max(0, oldRemaining - 1);
+        newRemaining = Math.max(0, newRemaining - 1);
+      }
+    }
+    yield { line, type };
+  }
+}
+
 // 增删行数：用于折叠状态下直接显示「+N / -N」，不用展开就能看清改动规模。
-function diffStats(raw) {
+function diffStats(normalized) {
   let add = 0;
   let del = 0;
-  for (const line of normalizeLegacyDiff(raw).split("\n")) {
-    if (!line) continue;
-    if (isAddedLine(line)) add += 1;
-    else if (isRemovedLine(line)) del += 1;
+  for (const { type } of walkDiffLines(normalized)) {
+    if (type === "add") add += 1;
+    else if (type === "del") del += 1;
   }
   return { add, del };
 }
@@ -275,8 +332,7 @@ function pairDiffBlock(removed, added) {
   return paired === 0 ? unpairedRows(removed, added) : rows;
 }
 
-function splitDiffRows(raw) {
-  const lines = normalizeLegacyDiff(raw).split("\n");
+function splitDiffRows(normalized) {
   const rows = [];
   let pendingDel = [], pendingAdd = [];
   const flush = () => {
@@ -287,18 +343,21 @@ function splitDiffRows(raw) {
     pendingDel = [];
     pendingAdd = [];
   };
-  for (const line of lines) {
-    if (!line) continue;
-    if (line.startsWith("---") || line.startsWith("+++")) continue;
-    if (line.startsWith("@@")) { flush(); rows.push({ type: "hunk", text: line }); continue; }
-    if (isRemovedLine(line)) { pendingDel.push({ text: line.slice(1), kind: "del" }); continue; }
-    if (isAddedLine(line)) { pendingAdd.push({ text: line.slice(1), kind: "add" }); continue; }
+  for (const { line, type } of walkDiffLines(normalized)) {
+    if (type === "hunk") {
+      flush();
+      rows.push({ type: "hunk", text: line });
+      continue;
+    }
+    if (type === "del") { pendingDel.push({ text: line.slice(1), kind: "del" }); continue; }
+    if (type === "add") { pendingAdd.push({ text: line.slice(1), kind: "add" }); continue; }
+    // 上下文行（以及文件头、「\ 文件末尾无换行」）到此为止：先把上面那段增删配完，
+    // 免得把上下两处改动配成「这行改成了那行」；行本身不渲染。
     flush();
-    const value = line.startsWith(" ") ? line.slice(1) : line;
-    rows.push({ type: "row", left: { text: value, kind: "ctx" }, right: { text: value, kind: "ctx" } });
   }
   flush();
-  return rows;
+  // 只有 hunk 头的 diff（老数据里可能存在）没有任何可看的增删，当空 diff 处理。
+  return rows.some((row) => row.type !== "hunk") ? rows : [];
 }
 
 // 只把「真正变了的那一小段」包起来，整行仍然是原先的红/绿底色。
@@ -319,8 +378,8 @@ function highlightChanged(value, counterpart) {
   return `${esc(head)}<mark class="diff-mark">${esc(middle)}</mark>${esc(tail)}`;
 }
 
-function renderSplitDiff(raw) {
-  const rows = splitDiffRows(raw);
+function renderSplitDiff(normalized) {
+  const rows = splitDiffRows(normalized);
   if (!rows.length) return "";
   const cells = rows.map((row) => {
     if (row.type === "hunk") return `<div class="diff-hunk mono">${esc(row.text)}</div>`;
@@ -337,8 +396,8 @@ function renderSplitDiff(raw) {
   return `<div class="diff-split mono" role="table" aria-label="左右对照的改动详情">${cells}</div>`;
 }
 
-function diffStatBadge(raw) {
-  const { add, del } = diffStats(raw);
+function diffStatBadge(normalized) {
+  const { add, del } = diffStats(normalized);
   if (!add && !del) return "";
   const parts = [];
   if (add) parts.push(`<b class="diff-stat-add">+${add}</b>`);
@@ -373,8 +432,8 @@ function renderChangeIndex(payload, slug, detailChanges = null) {
   if (!changes.length) return "";
   // 没有 event_changes 行时（旧事件 / html-only）目录只是信息摘要，不做死链。
   const linkable = detailed.length > 0;
-  return `<section class="detail-section">
-    ${sectionHead("CHANGES / 变化摘要", `${changes.length} 条摘要`)}
+  return `<details class="detail-section">
+    ${sectionHead("CHANGES / 变化摘要", `${changes.length} 条摘要`, "summary")}
     <div class="change-index">
       ${changes.map((change) => {
         const technical = isTechnicalChange(change);
@@ -393,7 +452,7 @@ function renderChangeIndex(payload, slug, detailChanges = null) {
         </${tag}>`;
       }).join("")}
     </div>
-  </section>`;
+  </details>`;
 }
 
 // 解读文本整理：省流 / 详细分析 / 证据。
@@ -525,6 +584,73 @@ function splitLongParagraphs(paragraphs, maxChars = 180) {
   return out;
 }
 
+function quotesBalanced(value) {
+  const stack = [];
+  for (const ch of String(value ?? "")) {
+    const expected = QUOTE_PAIRS[ch];
+    if (expected) { stack.push(expected); continue; }
+    if (stack.length && ch === stack[stack.length - 1]) stack.pop();
+  }
+  return stack.length === 0;
+}
+
+// 上游断段可能落在引号中间（线上出现过「…确定关闭吗？」/「」；…」），先按引号平衡合并。
+function mergeUnbalancedParagraphs(paragraphs) {
+  const out = [];
+  let buffer = "";
+  for (const paragraph of paragraphs) {
+    const source = text(paragraph);
+    if (!source) continue;
+    buffer = buffer ? `${buffer}${source}` : source;
+    if (quotesBalanced(buffer)) { out.push(buffer); buffer = ""; }
+  }
+  if (buffer) out.push(buffer);
+  return out;
+}
+
+// 只有上一段以句末标点收尾时才合并；否则「无标点短段 + 下一段」会粘成一句读不断的长串。
+const endsWithSentenceMark = (value) => /[。！？!?；;：:…]$/.test(String(value ?? "").trim());
+
+function mergeShortParagraphs(paragraphs, minChars = 40, maxChars = 220) {
+  const out = [];
+  let buffer = "";
+  for (const paragraph of paragraphs) {
+    if (!buffer) { buffer = paragraph; continue; }
+    if (buffer.length < minChars && buffer.length + paragraph.length <= maxChars && endsWithSentenceMark(buffer)) { buffer += paragraph; continue; }
+    out.push(buffer);
+    buffer = paragraph;
+  }
+  if (buffer) out.push(buffer);
+  return out;
+}
+
+// 段首残留标点：上一段的右引号 / 句号被切到了下一段开头（线上出现「」后接…」「」。与旧文案…」）。
+// 引号平衡合并处理不了「上一段本身已平衡」的情况，这里兜底：有上一段就丢掉，不把标点搬到段末。
+const LEADING_MARK_RE = /^[」』”）；;。！？，、]+/;
+
+function trimLeadingMarks(paragraphs) {
+  const out = [];
+  for (const paragraph of paragraphs) {
+    const match = paragraph.match(LEADING_MARK_RE);
+    if (match && out.length) {
+      const rest = paragraph.slice(match[0].length).trim();
+      if (rest) out.push(rest);
+      continue;
+    }
+    out.push(paragraph);
+  }
+  return out;
+}
+
+// 详细分析分段：先修引号断裂，再清段首残留标点、合并短段，最后才切超长段；不跨主题合并。
+function reflowParagraphs(paragraphs) {
+  const cleaned = paragraphs.map((paragraph) => text(paragraph)).filter(Boolean);
+  return splitLongParagraphs(
+    mergeShortParagraphs(trimLeadingMarks(mergeUnbalancedParagraphs(cleaned))),
+    260,
+  );
+}
+
 function briefPointsFor(event, analysis) {
   const structured = cleanTextList(analysis?.tldr_points, 30, 300);
   if (structured.length) return structured;
@@ -535,7 +661,7 @@ function briefPointsFor(event, analysis) {
   const summary = text(event.summary);
   if (summary) return splitBriefPoints(summary, 2, 120);
   const changed = text(event.payload?.what_changed);
-  return splitBriefPoints(changed || summary, 2, 120);
+  return splitBriefPoints(changed, 2, 120);
 }
 
 function legacySectionsFor(event, analysis, { preferEventCopy = false } = {}) {
@@ -567,18 +693,32 @@ function buildDetailBrief(event, analysis) {
     .slice(0, 100);
   const structuredPoints = cleanTextList(sourceAnalysis?.tldr_points, 30, 300);
   const overview = String(sourceAnalysis?.overview ?? "").trim().slice(0, 2000);
+  // 判读模板改版后的两块：结论（一句话）与逐条影响（与省流一一对应）。
+  // 老事件没有这两个字段，渲染时按空值跳过，页面不会多出空块。
+  const conclusion = String(sourceAnalysis?.conclusion ?? "").trim().slice(0, 2000);
+  const impacts = cleanTextList(sourceAnalysis?.impacts, 20, 300);
   // 有 tldr_points / overview 也算模型结构化字段：即使模型漏了 sections，也不要把有效省流丢掉。
-  const hasModelFields = structuredSections.length > 0 || structuredPoints.length > 0 || Boolean(overview);
+  const hasModelFields = structuredSections.length > 0 || structuredPoints.length > 0
+    || Boolean(overview) || Boolean(conclusion) || impacts.length > 0;
   const points = briefPointsFor(event, sourceAnalysis);
   const rawSections = structuredSections.length ? structuredSections : legacySectionsFor(event, sourceAnalysis, { preferEventCopy: correctedCopy });
   const deduped = dedupeBriefAndSections(points, rawSections);
-  if (!deduped.points.length && !deduped.sections.length && !overview) return null;
+  if (!deduped.points.length && !deduped.sections.length && !overview && !conclusion && !impacts.length) return null;
   return {
     source: correctedCopy ? "recheck" : structuredSections.length ? "model" : sourceAnalysis ? "legacy_analysis" : "legacy_event",
     tldr_points: deduped.points, overview: hasModelFields ? overview : "", sections: deduped.sections,
+    conclusion: dedupeConclusion(conclusion, deduped.points),
+    impacts,
     action: String(correctedCopy ? event.action : sourceAnalysis?.action || event.action || event.payload?.action || "").trim().slice(0, 800),
     degraded: Boolean(sourceAnalysis?.degraded ?? event.payload?.degraded),
   };
+}
+
+// 结论和省流逐字相同（单条省流时常见）就只留省流，别让读者把同一句话读两遍。
+function dedupeConclusion(conclusion, points) {
+  if (!conclusion) return "";
+  const key = normalizeForCompare(conclusion);
+  return key && points.some((point) => normalizeForCompare(point) === key) ? "" : conclusion;
 }
 
 // 发版详情：DSH 直接照搬官方更新日志；手机 App 只展示一个最早发布日期。
@@ -598,7 +738,8 @@ function renderDshReleaseNotes(event) {
     const day = formatReleaseDay(desktopDates[channel] || "");
     const file = objectOr(desktopFiles[channel]);
     const size = Number(file.size) > 0 ? ` · ${formatBytes(Number(file.size))}` : "";
-    const link = file.url ? ` · <a href="${attr(file.url)}" target="_blank" rel="noopener noreferrer">下载安装包</a>` : "";
+    const downloadUrl = safeHttpUrl(file.url);
+    const link = downloadUrl ? ` · <a href="${attr(downloadUrl)}" target="_blank" rel="noopener noreferrer">下载安装包</a>` : "";
     const label = String(channel).startsWith("mac-arm64:")
       ? `Mac arm64 ${String(channel).split(":")[1] || ""}`
       : `Windows ${channel}`;
@@ -646,7 +787,7 @@ function renderAppReleaseDetail(event) {
   const notes = arrayOr(payload.notes).map((item) => text(item)).filter(Boolean).slice(0, 200);
   const releaseDay = payload.released_at ? formatReleaseDay(payload.released_at) : formatDate(event.changedTs, false);
   const rows = sources.map((source) => {
-    const label = String(source.label ?? "未知来源").trim(), sourceVersion = text(source.version), url = text(source.url);
+    const label = String(source.label ?? "未知来源").trim(), sourceVersion = text(source.version), url = safeHttpUrl(source.url);
     const labelHtml = url ? `<a href="${attr(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>` : esc(label);
     return `<li><strong>${labelHtml}</strong>${sourceVersion ? `：v${esc(sourceVersion)}` : ""}</li>`;
   }).join("");
@@ -666,24 +807,38 @@ function renderBriefAndDetail(brief, { hideTldr = false } = {}) {
   // DSH 提交批次没有可读的人工摘要：直接展示提交明细，不生成「省流」。
   const points = hideTldr ? [] : cleanTextList(brief.tldr_points, 30, 300);
   const overview = String(brief.overview ?? "").trim().slice(0, 2000);
+  // 结论 / 影响：详情页顺序是 省流 → 结论 → 影响 → 详细分析 → 变化明细 → 证据。
+  // 结论沿用省流的卡片排版（同一套 detail-brief + tldr-list），影响是逐条列表。
+  const conclusion = String(brief.conclusion ?? "").trim().slice(0, 2000);
+  const impacts = cleanTextList(brief.impacts, 20, 300);
   const sections = arrayOr(brief.sections)
     .map((section) => ({
       title: String(section?.title ?? "").trim().slice(0, 200),
-      paragraphs: splitLongParagraphs(cleanTextList(section?.paragraphs, 12, 1000)),
+      paragraphs: reflowParagraphs(cleanTextList(section?.paragraphs, 12, 1000)),
     }))
     .filter((section) => section.title && section.paragraphs.length)
     .slice(0, 100);
-  if (!points.length && !sections.length && !overview) return "";
+  if (!points.length && !sections.length && !overview && !conclusion && !impacts.length) return "";
   const action = String(brief.action ?? "").trim().slice(0, 800);
   const isModel = brief.source === "model";
   const detailTitle = isModel ? "详细分析 / FULL ANALYSIS" : "变化明细 / DETAILS";
   const detailCount = sections.length ? `<span class="mono">${sections.length} ${isModel ? "个主题" : "组"}</span>` : "";
   const legacyNote = isModel ? "" : `<p class="detail-legacy-note">按原始记录整理，未做结构化解读。</p>`;
+  // 结论 / 影响两块单独拼好：没有这两个字段时输出空串，详情页字节与改版前一致
+  // （golden 基线逐字节比对，多一个换行都会红）。
+  const conclusionHtml = conclusion ? `\n  <section class="detail-brief detail-conclusion">
+    ${sectionHead("结论 / CONCLUSION", "")}
+    <ul class="tldr-list"><li>${esc(conclusion)}</li></ul>
+  </section>` : "";
+  const impactsHtml = impacts.length ? `\n  <section class="detail-section detail-impact">
+    ${sectionHead("影响 / IMPACT", `${impacts.length} 条`)}
+    <ul class="brief-list">${impacts.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>
+  </section>` : "";
   return `${points.length ? `<section class="detail-brief">
     ${sectionHead("省流 / TL;DR", `${points.length} 条要点`)}
     <ul class="tldr-list">${points.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>
     ${brief.degraded ? `<p class="brief-caveat">本条结论依据有限，建议对照原文核实。</p>` : ""}
-  </section>` : ""}
+  </section>` : ""}${conclusionHtml}${impactsHtml}
   ${sections.length || overview ? `<details class="detail-section detail-full" open>
     <summary class="section-head"><h2 class="eyebrow">${detailTitle}</h2>${detailCount}</summary>
     <div class="detail-full-inner">
@@ -720,28 +875,65 @@ function sizeText(value) {
   return Number.isFinite(size) && size > 0 ? formatBytes(size) : "（无）";
 }
 
-function renderAnalysisTechnical(payload) {
-  const frontend = payload?.frontend;
-  if (!frontend || typeof frontend !== "object") return "";
+// 旧链路（webwatch 推上来的事件）没有 payload.meta，只能从 payload.frontend 反推对照行。
+// 字段口径与原来的「技术核对」完全一致，只是把「a → b」拆成两列。
+function frontendMetaRows(frontend) {
   const totals = objectOr(frontend.totals);
   const build = objectOr(frontend.new_build), oldBuild = objectOr(frontend.old_build);
   const rows = [];
-  if (frontend.old_commit || frontend.new_commit) rows.push(["版本", `${frontend.old_commit || "（无）"} → ${frontend.new_commit || "（无）"}`]);
-  if (oldBuild.appVersion || build.appVersion) rows.push(["应用版本", `${oldBuild.appVersion || "（无）"} → ${build.appVersion || "（无）"}`]);
-  if (oldBuild.commit_datetime || build.commit_datetime) rows.push(["构建时间", `${oldBuild.commit_datetime || "（无）"} → ${build.commit_datetime || "（无）"}`]);
-  const js = objectOr(frontend.main_js);
-  if (js.old_size || js.new_size) rows.push(["主包大小", `${sizeText(js.old_size)} → ${sizeText(js.new_size)}`]);
-  const css = objectOr(frontend.main_css);
-  if (css.old_size || css.new_size) rows.push(["样式大小", `${sizeText(css.old_size)} → ${sizeText(css.new_size)}`]);
-  if (Number(totals.manifest) > 0) {
-    rows.push(["资源清单", `${formatNumber(totals.manifest)} 个（新增 ${formatNumber(totals.added)}，移除 ${formatNumber(totals.removed)}，内容变化 ${formatNumber(totals.changed)}）`]);
+  const push = (label, before, after) => { rows.push([label, before, after]); };
+  if (frontend.old_commit || frontend.new_commit) {
+    push("版本", frontend.old_commit, frontend.new_commit);
   }
+  if (oldBuild.appVersion || build.appVersion) {
+    push("应用版本", oldBuild.appVersion, build.appVersion);
+  }
+  if (oldBuild.commit_datetime || build.commit_datetime) {
+    push("构建时间", oldBuild.commit_datetime, build.commit_datetime);
+  }
+  const js = objectOr(frontend.main_js);
+  if (js.old_size || js.new_size) {
+    push("主包大小", sizeText(js.old_size), sizeText(js.new_size));
+  }
+  const css = objectOr(frontend.main_css);
+  if (css.old_size || css.new_size) {
+    push("样式大小", sizeText(css.old_size), sizeText(css.new_size));
+  }
+  if (Number(totals.manifest) > 0) {
+    // 资源清单没有「旧值」，把总数放变化前、增删构成放变化后，读者一眼能对上账。
+    push("资源清单", `共 ${formatNumber(totals.manifest)} 个`,
+      `新增 ${formatNumber(totals.added)}、移除 ${formatNumber(totals.removed)}、内容变化 ${formatNumber(totals.changed)}`);
+  }
+  return rows;
+}
+
+// 对照行：新流水线事件用 payload.meta（采集侧按信号算好），老事件从 payload.frontend 反推。
+function technicalRows(payload) {
+  const meta = arrayOr(payload?.meta)
+    .filter((row) => row && typeof row === "object" && !Array.isArray(row))
+    .map((row) => [text(row.label), text(row.before), text(row.after)])
+    .filter(([label]) => label)
+    .slice(0, 12);
+  if (meta.length) return meta;
+  const frontend = payload?.frontend;
+  return frontend && typeof frontend === "object" ? frontendMetaRows(frontend) : [];
+}
+
+function renderTechnicalTable(payload) {
+  const rows = technicalRows(payload);
   if (!rows.length) return "";
-  return `<details class="detail-section">
+  // 默认展开：这张表就是「到底改了什么」的答案，折叠起来等于还要读者多点一次。
+  return `<details class="detail-section detail-technical" open>
     ${sectionHead("TECHNICAL / 技术核对", esc(`${rows.length} ITEMS`), "summary")}
-    <dl class="brief-facts">${rows.map(([term, value]) => `<div><dt>${esc(term)}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>
+    <div class="meta-table-wrap"><table class="meta-table">
+      <thead><tr><th>项目</th><th>变化前</th><th>变化后</th></tr></thead>
+      <tbody>${rows.map(([label, before, after]) => `<tr><th scope="row">${esc(label)}</th><td class="mono">${metaCell(before)}</td><td class="mono">${metaCell(after)}</td></tr>`).join("")}</tbody>
+    </table></div>
   </details>`;
 }
+
+// 单元格空值统一显示「（无）」，所有值都过 esc()。
+const metaCell = (value) => esc(text(value) || "（无）");
 
 function internalNotice(event) {
   if (!isUncapturedChange(event)) return "";
@@ -774,19 +966,29 @@ export function renderDetail({ event, previous, next, siteUrl, changes = [] }) {
         : "";
   // 旧 web 判读还带依据分组 / 技术核对，保留在详情页下方；结构化 docs 用事件自带证据列表。
   const evidenceHtml = analysis && !structuredBrief && !recheckCorrected ? renderAnalysisEvidence(event.payload, evidence) : "";
-  const technicalHtml = !structuredBrief && (analysis || technicalChangeDetail(event)) ? renderAnalysisTechnical(event.payload) : "";
+  // 技术核对改成「项目 / 变化前 / 变化后」三列表格后，新流水线事件也要出（原来只给旧 web 判读出），
+  // 所以不再看 structuredBrief；没有对照行（既无 meta 也无 frontend）时输出空串，历史页面逐字节不变。
+  const technicalHtml = renderTechnicalTable(event.payload);
   const detailChanges = arrayOr(changes);
   const changesHtml = renderChangeIndex(event.payload, event.slug, detailChanges);
   const decisionHtml = renderLevelDecision(event.payload);
   // 只有 event_changes 真有内容时才给「完整对比 / 变化摘要」入口，避免空页面（P2-49）。
-  const hasChangeRows = detailChanges.some((change) => (Array.isArray(change?.bullets) && change.bullets.some((bullet) => orText(bullet))) || orText(change?.diff));
+  const hasChangeRows = detailChanges.some(
+    (change) =>
+      (Array.isArray(change?.bullets) && change.bullets.some((bullet) => orText(bullet))) ||
+      orText(change?.diff) ||
+      Boolean(change?.hasDiff ?? change?.has_diff),
+  );
   const hasDiffRows = detailChanges.some((change) => change?.hasDiff ?? change?.has_diff);
-  const changesAction = hasChangeRows ? `<div class="detail-actions"><a class="button-primary" href="${attr(`/e/${event.slug}/changes`)}">${hasDiffRows ? "查看完整对比" : "查看全部变化摘要"} ${svg("arrow")}</a></div>` : "";
+  const compareAction = detailChanges.some(change => change?.note?.includes("节选")) ? "查看变化对比" : "查看完整对比";
+  const changesAction = hasChangeRows ? `<div class="detail-actions"><a class="button-primary" href="${attr(`/e/${event.slug}/changes`)}">${hasDiffRows ? compareAction : "查看全部变化摘要"} ${svg("arrow")}</a></div>` : "";
   const structureNote = event.kind === "html" && !hasChangeRows ? `<p class="muted detail-structure-note">本轮只检测到页面结构变化，没有可展示的文字对比。</p>` : "";
   // 省流句取 summary（新事件是 tldr）；详细解读优先用 payload.what_changed 全文。
   // 复核改过摘要时，旧 what_changed 可能已被证伪，必须让位给新摘要。
   const whatChanged = recheckCorrected ? orText(event.summary) || "没有额外说明。" : orText(event.payload?.what_changed) || event.summary || "没有额外说明。";
   const pageUrl = siteUrl ? `${siteUrl.replace(/\/$/, "")}/e/${event.slug}` : "";
+  const eventPageUrl = safeHttpUrl(event.pageUrl);
+  const eventArchiveUrl = safeHttpUrl(event.archiveUrl);
   const publishedTime = isoTimestamp(event.changedTs), modifiedTime = isoTimestamp(event.detectedTs || event.changedTs);
   const articleJsonLd = {
     "@context": "https://schema.org", "@type": "Article", headline: titleText, description: summaryText || titleText,
@@ -801,7 +1003,7 @@ export function renderDetail({ event, previous, next, siteUrl, changes = [] }) {
       <header class="detail-head">
         <div class="detail-kicker">
           <span class="mono">${esc(sourceLabel(event.source))} / ${esc(kindLabel(event.kind))}</span>
-          <span class="detail-kicker-meta">${qualityBadgeForEvent(event)}<span class="mono">${esc(formatDate(event.changedTs))}</span></span>
+          <span class="detail-kicker-meta"><span class="mono">${esc(formatDate(event.changedTs))}</span></span>
         </div>
         <div class="detail-title-row">
           <div>
@@ -820,22 +1022,23 @@ export function renderDetail({ event, previous, next, siteUrl, changes = [] }) {
             <p class="detail-copy">${esc(whatChanged)}</p>
           </section>
           <div class="detail-notes">
-            <section class="note-block">
+            ${event.impact ? `<section class="note-block">
               <h2 class="eyebrow">WHY IT MATTERS / 影响</h2>
-              <p>${esc(event.impact || "暂无影响解读。")}</p>
-            </section>
-            <section class="note-block">
+              <p>${esc(event.impact)}</p>
+            </section>` : ""}
+            ${event.action ? `<section class="note-block">
               <h2 class="eyebrow">WHAT TO DO / 建议</h2>
-              <p>${esc(event.action || "打开原始页面核对变化。")}</p>
-            </section>
+              <p>${esc(event.action)}</p>
+            </section>` : ""}
+            ${!event.impact && !event.action ? `<section class="note-block"><p>本轮没有可读文案，技术变化见下方核对表。</p></section>` : ""}
           </div>`}
           ${decisionHtml}
           ${isReleaseEvent ? "" : changesHtml}
           ${structureNote}
-          ${isReleaseEvent ? "" : (evidenceHtml || `<section class="detail-section">
-            <div class="section-head"><h2 class="eyebrow">EVIDENCE / 证据</h2><span class="mono">${evidence.length} ITEMS</span></div>
-            ${evidence.length ? evidenceList(evidence) : `<p class="muted">这次没有单独的文本证据，页面差异见上方明细。</p>`}
-          </section>`)}
+          ${isReleaseEvent ? "" : (evidenceHtml || (evidence.length ? `<details class="detail-section">
+            ${sectionHead("EVIDENCE / 证据", `${evidence.length} ITEMS`, "summary")}
+            ${evidenceList(evidence)}
+          </details>` : ""))}
           ${technicalHtml}
           ${isReleaseEvent ? "" : changesAction}
         </div>
@@ -848,8 +1051,8 @@ export function renderDetail({ event, previous, next, siteUrl, changes = [] }) {
               <div><dt>发现时间</dt><dd>${esc(formatDate(event.detectedTs))}</dd></div>
               <div><dt>${event.kind === "dsh_release" ? "说明条数" : event.kind === "dsh_commit" ? "提交数" : event.kind === "app_release" ? "平台数" : "变化处"}</dt><dd>${formatNumber(event.signalCount)}</dd></div>
             </dl>
-            ${event.pageUrl ? `<a class="button-primary full" href="${attr(event.pageUrl)}" target="_blank" rel="noopener noreferrer">打开原始页面 ${svg("arrow")}</a>` : ""}
-            ${event.archiveUrl ? `<a class="button-quiet full" href="${attr(event.archiveUrl)}" target="_blank" rel="noopener noreferrer">查看归档快照</a>` : ""}
+            ${eventPageUrl ? `<a class="button-primary full" href="${attr(eventPageUrl)}" target="_blank" rel="noopener noreferrer">打开原始页面 ${svg("arrow")}</a>` : ""}
+            ${eventArchiveUrl ? `<a class="button-quiet full" href="${attr(eventArchiveUrl)}" target="_blank" rel="noopener noreferrer">查看归档快照</a>` : ""}
           </div>
           <div class="aside-box aside-note">
             <h2 class="eyebrow">READ THIS WAY</h2>
@@ -873,11 +1076,12 @@ export function renderDetail({ event, previous, next, siteUrl, changes = [] }) {
 function renderChangeGroup(change, index, open) {
   const bullets = arrayOr(change.bullets).filter(Boolean);
   const hasDiff = Boolean(change.hasDiff ?? change.has_diff);
-  const rawDiff = hasDiff ? String(change.diff || "") : "";
-  const diffHtml = hasDiff ? renderSplitDiff(rawDiff) : "";
+  // normalizeLegacyDiff 是逐字符解析，只做一次，统计与渲染共用同一份归一化结果。
+  const diffText = hasDiff ? normalizeLegacyDiff(change.diff || "") : "";
+  const diffHtml = hasDiff ? renderSplitDiff(diffText) : "";
   const note = orText(change.note);
   const bytes = Number(change.diffBytes ?? change.diff_bytes ?? 0);
-  const stat = hasDiff ? diffStatBadge(rawDiff) : "";
+  const stat = hasDiff ? diffStatBadge(diffText) : "";
   const tags = `${changeTags(change)}${hasDiff && bytes ? `<span class="change-size mono">${esc(formatBytes(bytes))}</span>` : ""}`;
   return `<details class="change change-group" id="change-${index}"${open ? " open" : ""}>
     <summary class="change-head">
@@ -898,7 +1102,7 @@ export function renderEventChanges({ event, changes, siteUrl, showAll = false })
   const withDiff = groups.filter((change) => (change.hasDiff ?? change.has_diff) && !change.noise).length;
   // 没有 diff 的 webwatch 事件不能自称「左右对照」：改成「变化摘要」，也不提供「展开全部」。
   const hasDiff = withDiff > 0;
-  const modeLabel = hasDiff ? "完整对比" : "变化摘要";
+  const modeLabel = !hasDiff ? "变化摘要" : groups.some(change => change?.note?.includes("节选")) ? "变化对比（含节选）" : "完整对比";
   const toolbar = groups.length
     ? `<div class="changes-toolbar">
         <span class="mono">${groups.length} 组${hasDiff ? ` · ${withDiff} 组有实质对比` : "变化摘要"}</span>
@@ -910,7 +1114,7 @@ export function renderEventChanges({ event, changes, siteUrl, showAll = false })
     : "";
   const lead = !groups.length ? "该事件暂无对比明细。"
     : hasDiff
-      ? `完整对比：共 ${groups.length} 组变化，其中 ${withDiff} 组有实质改动。默认全部折叠，点开任意一组看左右对照的改动；也可以直接「展开全部」。`
+      ? `${modeLabel}：共 ${groups.length} 组变化，其中 ${withDiff} 组有实质改动。默认全部折叠，点开任意一组看左右对照的改动；也可以直接「展开全部」。`
       : `变化摘要：共 ${groups.length} 组变化，默认全部折叠，点开任意一组查看具体变化。`;
   const body = `<main class="page-main detail-page changes-page">
     <nav class="breadcrumb" aria-label="面包屑">

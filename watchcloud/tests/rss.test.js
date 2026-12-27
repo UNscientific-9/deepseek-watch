@@ -145,3 +145,65 @@ test("empty feed is still valid RSS", () => {
   assert.ok(xml.includes("<lastBuildDate>"));
   assert.ok(!xml.includes("<item>"));
 });
+
+test("feed description ends with a link back to the site", () => {
+  const xml = renderFeed({ events: [event], siteUrl: "https://example.com/" });
+  // 末尾回站入口：多数阅读器只渲染 description，不展示 <link>
+  assert.ok(xml.includes("——\nDeepSeek 观测站：https://example.com</description>"));
+  // base 的尾斜杠不能变成 //
+  assert.ok(!xml.includes("https://example.com//"));
+});
+
+test("feed carries the conclusion and per-item impacts", () => {
+  const xml = renderFeed({
+    events: [
+      {
+        ...event,
+        payload: {
+          analysis: {
+            conclusion: "本轮只新增埋点，界面不可见。",
+            impacts: ["普通用户无需操作", "输入行为只用于统计"],
+          },
+        },
+      },
+    ],
+    siteUrl: "https://example.com",
+  });
+  assert.ok(xml.includes("结论：本轮只新增埋点，界面不可见。"));
+  assert.ok(xml.includes("影响：\n· 普通用户无需操作\n· 输入行为只用于统计"));
+  assert.ok(xml.includes("省流：输出价 13.5 → 15 元"));
+  // 顺序：结论 → 影响 → 省流 → 建议
+  // channel 也有 <description>，必须从 <item> 之后取，否则截到的是频道简介
+  const item = xml.slice(xml.indexOf("<item>"));
+  const body = item.slice(item.indexOf("<description>"), item.indexOf("</description>"));
+  assert.ok(body.indexOf("结论：") < body.indexOf("影响："));
+  assert.ok(body.indexOf("影响：") < body.indexOf("省流："));
+  assert.ok(body.indexOf("省流：") < body.indexOf("建议："));
+});
+
+test("conclusion identical to the summary is not repeated", () => {
+  const xml = renderFeed({
+    events: [{ ...event, payload: { analysis: { conclusion: "输出价 13.5 → 15 元" } } }],
+    siteUrl: "https://example.com",
+  });
+  assert.ok(!xml.includes("结论："));
+  assert.ok(xml.includes("省流：输出价 13.5 → 15 元"));
+});
+
+test("event without analysis keeps the old single-paragraph body", () => {
+  const xml = renderFeed({ events: [event], siteUrl: "https://example.com" });
+  assert.ok(!xml.includes("结论："));
+  assert.ok(!xml.includes("影响：\n·"));
+  assert.ok(xml.includes("影响：成本会变化"));
+  assert.ok(xml.includes("建议：检查预算"));
+});
+
+test("source feed footer still points at the site root", () => {
+  const xml = renderFeed({
+    events: [{ ...event, id: "docs:2", slug: "docs-2" }],
+    source: "docs",
+    siteUrl: "https://example.com",
+  });
+  assert.ok(xml.includes("DeepSeek 观测站：https://example.com</description>"));
+});
+

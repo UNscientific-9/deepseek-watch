@@ -3,10 +3,12 @@ import {
   LEVELS, REPO_URL, SITE_NAME, SITE_NAME_EN, SITE_TAGLINE,
   SOURCE_ORDER, STATUS_LABELS, sourceLabel,
 } from "./constants.js";
+import { dayKey } from "./time.js";
 import { ASSET_VERSION } from "./version.js";
 
 const BEIJING = "Asia/Shanghai";
 export const QQ_GROUP_NUMBER = "721260245"; // 项目公开交流群；如需隐藏，改为空字符串
+
 
 // Intl 格式器只构造一次：列表/详情页每次请求要格式化几十到几百个时间戳。
 const DATE_TIME_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
@@ -57,16 +59,14 @@ export function formatReleaseDay(value) {
   return Number.isNaN(parsed) ? valueText : DAY_FORMATTER.format(new Date(parsed));
 }
 
-export function formatDay(ts) { return formatDate(ts, false); }
 export function formatNumber(value) { return NUMBER_FORMATTER.format(Number(value) || 0); }
 
-export function dayKey(ts) {
-  const { year, month, day } = dateParts(DAY_FORMATTER, new Date(Number(ts) * 1000));
-  return `${year}-${month}-${day}`;
-}
+// 北京时间切日统一由 time.js 提供，渲染层只做转发。
+export { dayKey };
 
 // 12 小时内用相对时间；再往前改用绝对时间（今天 / 昨天 / MM-DD HH:mm）。
-export function formatRelativeTime(ts, nowTs = nowSeconds()) {
+// dayContext 由列表入口一次算好「今天 / 昨天」的日期键，逐行渲染时不再重复跑 Intl。
+export function formatRelativeTime(ts, nowTs = nowSeconds(), dayContext = null) {
   const value = Number(ts) || 0;
   if (!value) return "—";
   const now = Number(nowTs) || nowSeconds();
@@ -77,8 +77,10 @@ export function formatRelativeTime(ts, nowTs = nowSeconds()) {
   const day = dayKey(value);
   const full = formatDate(value);
   const time = full.slice(11);
-  if (day === dayKey(now)) return `今天 ${time}`;
-  if (day === dayKey(now - 86400)) return `昨天 ${time}`;
+  const today = dayContext?.today ?? dayKey(now);
+  const yesterday = dayContext?.yesterday ?? dayKey(now - 86400);
+  if (day === today) return `今天 ${time}`;
+  if (day === yesterday) return `昨天 ${time}`;
   return `${full.slice(5, 10)} ${time}`;
 }
 
@@ -109,7 +111,6 @@ const ICONS = {
   chat: '<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v7a2.5 2.5 0 0 1-2.5 2.5H9l-5 4v-4.6A2.5 2.5 0 0 1 4 12.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><circle cx="8.5" cy="9" r="1" fill="currentColor"/><circle cx="12" cy="9" r="1" fill="currentColor"/><circle cx="15.5" cy="9" r="1" fill="currentColor"/>',
   moon: '<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z" fill="none" stroke="currentColor" stroke-width="1.5"/>',
   sun: '<circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
-  up: '<path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="1.6"/>',
 };
 
 export function svg(name, className = "") {
@@ -160,8 +161,7 @@ export function levelBadge(level) {
   return `<span class="level level-${Number(level)}"><span class="level-num">${Number(level)}</span>${esc(info.label)}</span>`;
 }
 
-// 质量闸门状态：只在列表 / 详情显示需要读者留意的状态；unknown / ok 不打扰读者。
-const QUALITY_LABELS = { partial: "待核实", repaired: "已按证据修正", internal: "仅技术变化", contradiction: "结论矛盾", missing: "证据缺失" };
+// 质量闸门状态只在状态页做汇总统计，事件列表 / 详情页不再挂徽标（用户 2026-12-04 要求）。
 // 状态页质量分布需要覆盖全部取值，用更短的中文标签，避免一排徽标挤爆一行。
 export const QUALITY_DISTRIBUTION_LABELS = {
   ok: "可信", partial: "待核实", repaired: "已修正", internal: "仅技术",
@@ -177,25 +177,8 @@ export function eventQuality(event) {
   return QUALITY_VALUES.has(raw) ? raw : "unknown";
 }
 
-function qualityBadge(quality) {
-  const key = String(quality || "");
-  const label = QUALITY_LABELS[key];
-  return label ? `<span class="quality-badge quality-${key}">${esc(label)}</span>` : "";
-}
-
 function historyRewriteRecord(event) {
   return recordOrNull(objectOr(event?.payload).history_rewrite);
-}
-
-// 只有复核明确修正为 ok/repaired 才隐藏旧标记；partial 必须保留，history_rewrite 之后也不能掩盖。
-export function qualityBadgeForEvent(event) {
-  const quality = eventQuality(event);
-  const recheck = recordOrNull(event?.payload?.recheck);
-  const state = String(recheck?.state || event?.recheckState || "").trim().toLowerCase();
-  const verdict = String(recheck?.verdict || event?.recheckVerdict || "").trim().toLowerCase();
-  const confirmedDone = !historyRewriteRecord(event) && state === "done" && verdict === "confirmed";
-  if (confirmedDone && (quality === "ok" || quality === "repaired")) return "";
-  return qualityBadge(quality);
 }
 
 // 复核标记只用于已经做过「重评 / 自动复核」的事件；普通事件不打扰读者。
@@ -214,7 +197,7 @@ function formatReviewDate(value) {
 }
 
 // 复核/重评依据里的内部口径（signals、docwatch 规则、级别维持 3）统一改成读者能懂的说法。
-export function plainReviewText(value) {
+function plainReviewText(value) {
   return String(value ?? "")
     .replace(/signals/gi, "信号")
     .replace(/docwatch\s*规则/gi, "监控规则")
@@ -417,8 +400,7 @@ export function layout({
         </div>
       </div>
       <div class="footer-meta">
-        <p><span class="mono">NO ACCOUNTS · NO COOKIES · NO TRACKERS</span></p>
-        <p>只保存公开页面的变化与 RSS 拉取次数，不保存访问者身份。</p>
+        <p><span class="mono">NO ACCOUNTS · NO COOKIES</span></p>
         <p>非官方项目，与 DeepSeek 及其关联公司无隶属或授权关系。</p>
         <p><a href="/subscribe">订阅方式</a> <span class="sep">/</span> <a href="/about">关于本站</a>${QQ_GROUP_NUMBER ? ` <span class="sep">/</span> <a href="/about#qq">QQ 交流群</a>` : ""} <span class="sep">/</span> <a href="${attr(REPO_URL)}" target="_blank" rel="noopener">GitHub 源码</a> <span class="sep">/</span> <a href="/status">监控状态</a></p>
       </div>
@@ -442,10 +424,13 @@ export function sidebar({ counts = {}, activeSource = "", activeLevel = "", q = 
     ["q", q, q],
     ["level", activeLevel, activeLevel !== ""],
   ]);
-  const filterUrl = (level) => withQuery(basePath, [
-    ["q", q, q],
-    ["level", level, level !== ""],
-  ]);
+  // 空级别必须显式写 level=all：首页省略 level 时默认只看「重要」，不能靠省略表达「全部」。
+  const filterUrl = (level) => {
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    params.set("level", level === "" ? "all" : String(level));
+    return urlWithQuery(basePath, params);
+  };
   return `<aside class="ledger" aria-label="筛选与来源">
     <div class="ledger-block">
       <p class="eyebrow">来源</p>
@@ -459,16 +444,26 @@ export function sidebar({ counts = {}, activeSource = "", activeLevel = "", q = 
     <div class="ledger-block">
       <p class="eyebrow">级别</p>
       <nav class="level-nav">
-        <a class="${activeLevel === "" ? "is-active" : ""}" href="${attr(filterUrl(""))}"${activeLevel === "" ? ' aria-current="true"' : ""}>所有级别 <b>${formatNumber(total)}</b></a>
-        ${[3, 2, 1, 0].map((level) => `<a class="${String(activeLevel) === String(level) ? "is-active" : ""}" href="${attr(filterUrl(String(level)))}"${String(activeLevel) === String(level) ? ' aria-current="true"' : ""}>
+        <a class="level-option${activeLevel === "" ? " is-active" : ""}" href="${attr(filterUrl(""))}"${activeLevel === "" ? ' aria-current="true"' : ""}>
+          <span class="level-dot level-dot-all" aria-hidden="true"></span>
+          <span>所有级别</span> <b>${formatNumber(total)}</b>
+        </a>
+        ${[3, 2, 1, 0].map((level) => {
+          const active = String(activeLevel) === String(level);
+          // 默认视图是「重要 + 值得看」：这两级同时淡亮，表示在范围内但不是单级筛选。
+          const included = activeLevel === "high" && (level === 3 || level === 2);
+          return `<a class="level-option level-option-${level}${active ? " is-active" : ""}${included ? " is-included" : ""}" data-level="${level}" href="${attr(filterUrl(String(level)))}"${active ? ' aria-current="true"' : ""}>
+          <span class="level-dot level-dot-${level}" aria-hidden="true"></span>
           ${levelBadge(level)} <b>${LEVELS[level].hint}</b>
-        </a>`).join("")}
+        </a>`;
+        }).join("")}
       </nav>
     </div>
     <div class="ledger-block">
       <p class="eyebrow">搜索</p>
       <form class="search-form" action="${attr(basePath)}" method="get">
-        ${activeLevel !== "" ? `<input type="hidden" name="level" value="${attr(activeLevel)}">` : ""}
+        <!-- 搜索按「全站所有级别」查：带着当前级别筛，会把轻微级的命中直接藏掉。 -->
+        <input type="hidden" name="level" value="all">
         <label class="sr-only" for="q">搜索信号</label>
         <input id="q" name="q" type="search" value="${attr(q)}" placeholder="模型、页面、关键词…" autocomplete="off">
         <button type="submit" aria-label="搜索">${svg("search")}</button>
@@ -484,7 +479,9 @@ function urlWithQuery(basePath, params) {
 
 export function filterChipUrl(basePath, params, drop, dropSource = false) {
   const query = new URLSearchParams(params);
-  query.delete(drop);
+  // 去掉级别筛选等于「看全部」，必须写成 level=all；直接删参数会被首页默认值吃掉。
+  if (drop === "level") query.set("level", "all");
+  else query.delete(drop);
   if (dropSource) query.delete("source");
   return urlWithQuery(basePath, query);
 }

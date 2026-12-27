@@ -6,11 +6,14 @@
 // - 只信任 Cloudflare 覆盖写入的 cf-connecting-ip，不信任客户端可伪造的 x-real-ip；
 // - 真正的分布式攻击仍由 Cloudflare 边缘防护兜底，这层主要防脚本刷接口和写放大。
 
+// 普通页面 / 健康检查共用同一个配额。
+const pageLimit = { max: 120, windowMs: 60_000 };
+
 const LIMITS = {
   ingest: { max: 30, windowMs: 60_000 },
   feed: { max: 60, windowMs: 60_000 },
-  page: { max: 120, windowMs: 60_000 },
-  health: { max: 120, windowMs: 60_000 },
+  page: pageLimit,
+  health: pageLimit,
 };
 
 const MAX_BUCKETS = 5000;

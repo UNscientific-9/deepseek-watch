@@ -239,3 +239,12 @@ test("单个事件组超过 50 条语句时拆批发送，不整批 500", async 
   assert.ok(sizes.length >= 2, "60 组明细必须拆成多批，实际：" + sizes.join(","));
   assert.ok(sizes.every((size) => size <= 50), "每批不超过 50 条：" + sizes.join(","));
 });
+
+test("signal_count 上限 100000：超限钳制，正常值保留，非法值回退 1", () => {
+  assert.equal(normalizeEventDetailed(event({ signal_count: 1_000_000 }), NOW).event.signalCount, 100_000);
+  assert.equal(normalizeEventDetailed(event({ signal_count: 100_000 }), NOW).event.signalCount, 100_000);
+  assert.equal(normalizeEventDetailed(event({ signal_count: 82 }), NOW).event.signalCount, 82);
+  assert.equal(normalizeEventDetailed(event({ signal_count: "abc" }), NOW).event.signalCount, 1);
+  assert.equal(normalizeEventDetailed(event({ signal_count: -5 }), NOW).event.signalCount, 1);
+  assert.equal(normalizeEventDetailed(event({ signal_count: Infinity }), NOW).event.signalCount, 1);
+});

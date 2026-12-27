@@ -62,8 +62,19 @@
         "biz_msg": "",
         "biz_data": {
           "generated_at": "{{now}}",
-          "quotas": []
+          "mute": false,
+          "quotas": [],
+          "chat": null
         }
+      }
+    },
+    "/api/v0/telemetry": {
+      "code": 0,
+      "msg": "",
+      "data": {
+        "biz_code": 0,
+        "biz_msg": "",
+        "biz_data": {}
       }
     },
     "/api/v0/client/settings": {

@@ -4,18 +4,11 @@ import { fileURLToPath } from "node:url";
 
 const base = (process.env.SITE_URL || "https://deepseek-watch.pages.dev").replace(/\/$/, "");
 const keyPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../public/indexnow-key.txt");
-let key = (process.env.INDEXNOW_KEY || "").trim();
-if (!key) {
-  try {
-    key = (await readFile(keyPath, "utf8")).trim();
-  } catch {
-    // 文件不存在时继续走下面的报错提示。
-  }
-}
+const key = (process.env.INDEXNOW_KEY || (await readFile(keyPath, "utf8"))).trim();
 const dryRun = process.argv.includes("--dry-run");
 
 if (!/^[a-f0-9]{8,128}$/i.test(key)) {
-  console.error("Set INDEXNOW_KEY (8-128 hex characters) or add public/indexnow-key.txt.");
+  console.error("IndexNow key must be 8-128 hexadecimal characters.");
   process.exit(1);
 }
 

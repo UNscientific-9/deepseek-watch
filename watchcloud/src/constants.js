@@ -1,4 +1,6 @@
 export const SITE_NAME = "DeepSeek 观测站";
+export const STATUS_HISTORY_SIZE = 14;
+export const STATUS_TREND_DAYS = 7;
 export const SITE_NAME_EN = "DEEPSEEK SIGNAL / UNOFFICIAL";
 export const SITE_TAGLINE = "把每一次变化，变成可读的信号。";
 export const REPO_URL = "https://github.com/UNscientific-9/deepseek-watch";
@@ -38,7 +40,9 @@ export const SOURCES = {
     label: "模型指纹",
     short: "FINGERPRINT",
     description: "官方价格页的模型版本与 GET /models 当前模型目录；配置 API 后还会监控 system_fingerprint。",
-    cadence: "模型目录每 5 分钟 · 指纹每 30 分钟",
+    cadence: "模型目录每 5 分钟 · 指纹每 10 分钟（变化后加密）",
+    // 来源页需要额外读取 models_snapshot 才能渲染「当前模型目录」面板。
+    catalog: true,
   },
 };
 
@@ -64,6 +68,14 @@ export function sourceLabel(source) {
 
 export function levelLabel(level) {
   return LEVELS[Number(level)]?.label || "噪音";
+}
+
+// 筛选值除了 0/1/2/3，还有两种组合："" 表示全部，"high" 表示「重要 + 值得看」。
+// 不能直接喂给 levelLabel：Number("high") 是 NaN，会掉到「噪音」。
+export function levelFilterLabel(value) {
+  if (value === "high") return "重要 + 值得看";
+  if (value === "" || value === null || value === undefined) return "所有级别";
+  return levelLabel(value);
 }
 
 export function isSource(value) {
